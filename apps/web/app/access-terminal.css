@@ -1,0 +1,34 @@
+.matrix-access.auth-page{position:relative;isolation:isolate;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100svh;padding:150px 24px 110px;overflow:hidden;background:#000;gap:0}
+.matrix-access>.mx-atmosphere{z-index:-1;position:absolute;inset:0}
+.matrix-access>.mx-atmosphere video{object-position:center}
+.matrix-access .auth-story{display:none}
+.matrix-access .mx-access-header{position:absolute;top:0;left:0;right:0;height:105px;display:flex;align-items:center;justify-content:center;padding:25px 4%}
+.matrix-access .mx-access-back{position:absolute;right:4%;font:11px MatrixLabel,monospace;text-transform:uppercase;color:#aaa}
+.matrix-access .auth-panel{position:relative;display:block;min-height:0;width:100%;max-width:390px;margin:0;padding:0;border:0;background:transparent;box-shadow:none}
+.matrix-access .auth-panel>.text-link{display:none}
+.matrix-access .auth-panel form{display:flex;flex-direction:column;gap:0;width:100%;max-width:none;margin:0;background:transparent}
+.matrix-access .auth-panel .eyebrow{font:10px MatrixLabel,monospace;letter-spacing:.08em;color:#aaa;text-align:center;margin-bottom:16px}
+.matrix-access .auth-panel h1{font:400 42px/1.1 MatrixDisplay,Arial,sans-serif;letter-spacing:-.035em;color:#fff;text-align:center}
+.matrix-access .auth-panel form>p{font-size:16px;color:#a5a5ad;text-align:center;margin:14px 0 34px}
+.matrix-access .auth-panel label{display:block;font:11px MatrixLabel,monospace;text-transform:uppercase;letter-spacing:.05em;color:#c4c4ca;margin:0 0 26px}
+.matrix-access .auth-panel input{display:block;width:100%;height:42px;min-height:42px;border:0;border-bottom:1px solid #ffffff50;border-radius:0;background:#0002;box-shadow:none;color:#fff;padding:8px 0;font:17px MatrixDisplay,Arial,sans-serif;letter-spacing:0;margin:4px 0 0;transition:border-color .2s}
+.matrix-access .auth-panel input:focus{border-color:#fff;outline:none;box-shadow:0 1px 0 #fff}
+.matrix-access .auth-panel input::placeholder{color:#8d8d97;font-size:14px}
+.matrix-access .mx-mfa{margin:-3px 0 24px;color:#aaa}
+.matrix-access .mx-mfa summary{font-size:13px;cursor:pointer;list-style:none;display:flex;justify-content:space-between;gap:12px;padding:9px 0}
+.matrix-access .mx-mfa summary::-webkit-details-marker{display:none}
+.matrix-access .mx-mfa summary:after{content:'+'}
+.matrix-access .mx-mfa[open] summary:after{content:'−'}
+.matrix-access .mx-mfa label{margin:16px 0 0}
+.matrix-access .auth-panel button[type=submit]{display:flex;justify-content:center;align-items:center;min-height:48px;border:1px solid #ffffff75;border-radius:2px;background:#ffffff0d;backdrop-filter:blur(12px);color:#fff;font:15px MatrixDisplay,Arial,sans-serif;box-shadow:none;transition:background .2s;margin:0 0 20px}
+.matrix-access .auth-panel button[type=submit]:hover{background:#ffffff1a}
+.matrix-access .auth-panel button[type=submit]:disabled{opacity:.5;cursor:wait}
+.matrix-access .auth-panel form>a{font-size:13px;text-align:center;color:#bdbdc5}
+.matrix-access .auth-panel .notice,.matrix-access .auth-panel .error{border:1px solid #ffffff26;background:#080808d9;font-size:14px;padding:14px;line-height:1.5;color:#ddd;margin:0 0 18px}
+.matrix-access .auth-panel .error{color:#ffb6b6;border-color:#aa555550}
+.matrix-access .auth-panel .auth-mode-note{border:0;background:transparent;text-align:center;color:#909097;padding:0;margin:30px auto 0;max-width:320px;font-size:12px}
+.matrix-access .mx-access-footer{position:absolute;bottom:28px;left:4%;right:4%;display:flex;justify-content:space-between;align-items:center;border:0;background:transparent;padding:0;color:#8c8c95;font:10px MatrixLabel,monospace}
+.matrix-access .mx-access-footer nav{display:flex;gap:25px;margin-right:155px}
+@media(max-width:600px){.matrix-access.auth-page{padding:145px 25px 120px;min-height:100svh}.matrix-access .mx-access-header{height:90px;justify-content:flex-start;padding:22px 25px}.matrix-access .mx-access-back{right:25px;font-size:10px}.matrix-access .auth-panel{max-width:360px}.matrix-access .auth-panel h1{font-size:38px}.matrix-access .mx-access-footer{left:25px;right:25px;bottom:65px}.matrix-access .mx-access-footer nav{margin:0;gap:18px}.matrix-access>.mx-atmosphere video{object-position:50% 30%}.matrix-access .mx-motion-button{bottom:15px}}
+
+.matrix-access .auth-panel .eyebrow{display:block}

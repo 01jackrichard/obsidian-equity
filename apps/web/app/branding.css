@@ -1,0 +1,18 @@
+/* Native vector mark: transparent counters and background, sharp at every size. */
+@font-face{font-family:ObsidianFellix;src:url('/fonts/matrix-display.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+.oe-mark{display:inline-block;flex-shrink:0;width:42px;height:42px;background-image:url('/brand/obsidian-equity.svg');background-size:contain;background-position:center;background-repeat:no-repeat}
+.oe-brand{display:inline-flex;align-items:center;gap:11px;color:#fff;text-decoration:none}
+.oe-name{display:block;white-space:nowrap;font:400 28px/1 ObsidianFellix,Arial,sans-serif;letter-spacing:-.045em;font-synthesis:none;text-transform:none}
+.brand .oe-mark{width:32px;height:32px}
+.brand:has(.oe-mark){font-family:ObsidianFellix,Arial,sans-serif;font-size:14px;letter-spacing:-.015em;gap:9px;font-weight:400}
+.brand:has(.oe-mark) b{font-weight:400}
+@media(max-width:600px){.oe-brand{gap:8px}.oe-brand .oe-mark{width:32px;height:32px}.oe-name{font-size:20px}.mx-header{padding-left:5%}}
+
+@media(max-width:420px){.mx-header .oe-brand{gap:6px}.mx-header .oe-brand .oe-mark{width:25px;height:25px}.mx-header .oe-name{font-size:18px}}
+
+/* Outlined wordmark; no font fallback or synthetic browser spacing. */
+.oe-wordmark{display:block;width:218px;aspect-ratio:159.6179/22.434;background:url('/brand/obsidian-wordmark.svg') center/contain no-repeat;flex-shrink:0}
+.oe-brand>.oe-mark{width:32px;height:32px}
+.oe-brand{gap:10px}
+@media(max-width:600px){.oe-wordmark{width:151px}.oe-brand>.oe-mark{width:26px;height:26px}.oe-brand{gap:7px}}
+@media(max-width:380px){.mx-header .oe-wordmark{width:126px}.mx-header .oe-brand>.oe-mark{width:22px;height:22px}.mx-header .oe-brand{gap:5px}}

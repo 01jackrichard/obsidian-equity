@@ -1,0 +1,1 @@
+import Workspace from '@/components/workspace';import {titles} from '@/lib/navigation';import {notFound} from 'next/navigation';export default async function Page({params}:{params:Promise<{slug:string}>}){const {slug}=await params;if(!titles[slug])notFound();return <Workspace slug={slug}/>}

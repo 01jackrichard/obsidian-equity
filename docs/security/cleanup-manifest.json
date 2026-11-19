@@ -1,0 +1,62 @@
+[
+  {
+    "Path": ".deps",
+    "Bytes": 175418355.0
+  },
+  {
+    "Path": ".audit-deps\\media-tools",
+    "Bytes": 105516260.0
+  },
+  {
+    "Path": ".audit-deps\\typography",
+    "Bytes": 22122738.0
+  },
+  {
+    "Path": ".pytest_cache",
+    "Bytes": 11427.0
+  },
+  {
+    "Path": ".hypothesis",
+    "Bytes": 316728.0
+  },
+  {
+    "Path": "services\\api\\scratch",
+    "Bytes": null
+  },
+  {
+    "Path": "apps\\web\\dump_kh.py",
+    "Bytes": 306
+  },
+  {
+    "Path": "apps\\web\\dump_kh_2.py",
+    "Bytes": 333
+  },
+  {
+    "Path": "apps\\web\\scratch_read_app_js.py",
+    "Bytes": 658
+  },
+  {
+    "Path": "apps\\web\\tsconfig.tsbuildinfo",
+    "Bytes": 232071
+  },
+  {
+    "Path": "apps\\web\\components\\hero-motion.tsx",
+    "Bytes": 744
+  },
+  {
+    "Path": "apps\\web\\components\\orbit.tsx",
+    "Bytes": 1661
+  },
+  {
+    "Path": "apps\\web\\components\\faq-accordion-demo.tsx",
+    "Bytes": 188
+  },
+  {
+    "Path": "apps\\web\\components\\spotlight-navbar-demo.tsx",
+    "Bytes": 349
+  },
+  {
+    "Path": "apps\\web\\components\\ui\\faq-accordion.tsx",
+    "Bytes": 6692
+  }
+]

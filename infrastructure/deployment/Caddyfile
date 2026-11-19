@@ -1,0 +1,6 @@
+{$HERMES_DOMAIN} {
+    encode zstd gzip
+    reverse_proxy web:3000
+    header Strict-Transport-Security "max-age=31536000"
+    # Do not enable request logging: broker callbacks contain transient tokens.
+}

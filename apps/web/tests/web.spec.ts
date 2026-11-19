@@ -1,0 +1,5 @@
+import {test,expect} from '@playwright/test';
+test('public section navigation',async({page})=>{await page.goto('/');await expect(page.getByRole('heading',{name:'A PRIVATE TRADING INFRASTRUCTURE'})).toBeVisible();await page.getByRole('link',{name:'Vision',exact:true}).click();await expect(page.locator('#vision')).toBeInViewport();});
+test('login uses labels and password validation',async({page})=>{await page.goto('/login');await expect(page.getByLabel('Email address')).toBeVisible();await expect(page.getByLabel(/Password/)).toHaveAttribute('minlength','12');await expect(page.getByRole('button',{name:'Sign in →'})).toBeVisible();});
+test('private workspace requires authentication',async({page})=>{await page.goto('/dashboard');await expect(page.getByRole('heading',{name:'Access your workspace.'})).toBeVisible();});
+test('mobile public layout has no horizontal overflow',async({page})=>{await page.setViewportSize({width:390,height:844});await page.goto('/');expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBeTruthy();});
