@@ -167,9 +167,11 @@ def _step_synthetic(db, s, cfg: StrategyInput, d: dict, clock: datetime):
             d['protective_action'] = 'TRAILING_STOP_LOSS'
 
     if action and s.state in {'ACTIVE', 'ENTRY_PAUSED'}:
-        d['entry_cancelled'] = True
+        if quantity == 0 and int(d.get('entered', 0)) == 0:
+            d['entry_cancelled'] = True
         d['protective_action'] = action
-        record(db, s, 'order', {'event': 'ENTRY_CANCELLED', 'filled': d['entered'], 'remaining_cancelled': cfg.quantity - d['entered'], 'mode': 'paper'})
+        if cfg.quantity > d['entered']:
+            record(db, s, 'order', {'event': 'ENTRY_CANCELLED', 'filled': d['entered'], 'remaining_cancelled': cfg.quantity - d['entered'], 'mode': 'paper'})
         move(db, s, 'EXITING')
         alert(db, s, action)
 
@@ -177,9 +179,6 @@ def _step_synthetic(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         d['entry_cancelled'] = True
         d['protective_action'] = d.get('protective_action') or 'ENTRY_WINDOW_EXPIRED'
         move(db, s, 'ENTRY_PAUSED')
-
-    if s.state == 'ENTRY_PAUSED' and d.get('entry_cancelled') and int(d.get('quantity', 0)) == 0 and int(d.get('entered', 0)) == 0:
-        move(db, s, 'EXITING')
 
     if s.state == 'ACTIVE' and not d['entry_cancelled'] and d['entered'] < cfg.quantity:
         if fundamental_active:
@@ -261,7 +260,7 @@ def _step_synthetic(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         move(db, s, reconcile(d['quantity'], d['quantity'], False, False))
         if s.state == 'COMPLETED':
             d['closed_at'] = d.get('closed_at') or clock.isoformat()
-            if d.get('entered', 0) == 0 or d.get('entry_cancelled'):
+            if int(d.get('entered', 0)) == 0:
                 d['outcome'] = 'CANCELLED'
             else:
                 final_net = Decimal(d['realized']) - Decimal(d['fees'])
@@ -287,62 +286,161 @@ def _condition_triggered(cfg: StrategyInput, price: Decimal, st_direction: int |
     return False
 
 
-def _execute_kite_market_order(adapter, cfg: StrategyInput, tradingsymbol: str, tx_side: str, quantity: int, session_id: str, fallback_price: Decimal) -> tuple[bool, Decimal, str | None, str | None]:
-    """Place a single Zerodha order without blind retries on failure.
-    For Options (where Zerodha rejects MARKET orders), uses a marketable LIMIT order at or beyond LTP."""
-    tag = session_id.replace('-', '')[:20]
+def _sync_broker_order(adapter, order_id: str, fallback_price: Decimal) -> dict:
+    """Query Zerodha order history and extract latest status, filled qty, pending qty, avg price."""
+    try:
+        hist = adapter.order_history(order_id)
+        if isinstance(hist, list) and hist:
+            last_o = hist[-1]
+            status = str(last_o.get('status') or 'UNKNOWN').upper()
+            filled_qty = int(last_o.get('filled_quantity') or 0)
+            pending_qty = int(last_o.get('pending_quantity') or 0)
+            total_qty = int(last_o.get('quantity') or (filled_qty + pending_qty))
+            avg_p = last_o.get('average_price')
+            avg_decimal = Decimal(str(avg_p)) if avg_p and Decimal(str(avg_p)) > 0 else fallback_price
+            return {
+                'status': status,
+                'filled_quantity': filled_qty,
+                'pending_quantity': pending_qty,
+                'total_quantity': total_qty,
+                'average_price': avg_decimal,
+                'status_message': last_o.get('status_message') or '',
+                'order_timestamp': str(last_o.get('order_timestamp') or ''),
+            }
+    except Exception as e:
+        log.warning(f"Failed to fetch order history for {order_id}: {e}")
+    return {
+        'status': 'UNKNOWN',
+        'filled_quantity': 0,
+        'pending_quantity': 0,
+        'total_quantity': 0,
+        'average_price': fallback_price,
+        'status_message': 'Order status check failed',
+        'order_timestamp': '',
+    }
+
+
+def _find_broker_order_by_tag(adapter, tag: str) -> dict | None:
+    """Find today's order on Zerodha matching the unique tag (for idempotency and recovery)."""
+    try:
+        if not hasattr(adapter, 'orders'):
+            return None
+        orders = adapter.orders()
+        if isinstance(orders, list):
+            for o in orders:
+                if str(o.get('tag') or '') == tag:
+                    return o
+    except Exception:
+        pass
+    return None
+
+
+def _execute_kite_market_order(
+    adapter,
+    cfg: StrategyInput,
+    tradingsymbol: str,
+    tx_side: str,
+    quantity: int,
+    session_id: str,
+    fallback_price: Decimal,
+    existing_order_id: str | None = None,
+    order_tag: str | None = None,
+) -> tuple[str, Decimal, int, str | None, str | None]:
+    """Place or sync a Zerodha order with strict status checks and cross-cycle persistence.
+    Returns: (status, average_price, filled_quantity, order_id, error_message)
+    status can be: 'COMPLETE', 'PARTIALLY_FILLED', 'OPEN', 'REJECTED', 'CANCELLED', 'UNKNOWN'
+    """
+    tag = order_tag or session_id.replace('-', '')[:20]
     is_option = (
         cfg.market in {'index-options'}
         or cfg.contract_type in {'call', 'put'}
         or bool(cfg.option_type)
         or tradingsymbol.endswith(('CE', 'PE'))
+        or 'CE' in tradingsymbol
+        or 'PE' in tradingsymbol
     )
-    order_params = {
-        'live_confirmed': True,
-        'variety': 'regular',
-        'exchange': cfg.exchange,
-        'tradingsymbol': tradingsymbol,
-        'transaction_type': tx_side,
-        'quantity': quantity,
-        'product': cfg.product,
-        'validity': 'DAY',
-        'tag': tag,
-    }
-    if is_option:
-        tick = Decimal('0.05')
-        buffer = max(cfg.slippage, Decimal('2.0'), fallback_price * Decimal('0.05'))
-        if tx_side == 'BUY':
-            limit_p = ((fallback_price + buffer) / tick).quantize(Decimal('1')) * tick
-        else:
-            raw_p = max(Decimal('0.05'), fallback_price - buffer)
-            limit_p = ((raw_p) / tick).quantize(Decimal('1')) * tick
-        order_params['order_type'] = 'LIMIT'
-        order_params['price'] = str(limit_p)
-    else:
-        order_params['order_type'] = 'MARKET'
-        order_params['market_protection'] = '-1'
 
-    resp = adapter.place_order(**order_params)
-    order_id = str(resp.get('order_id') or '')
-    exec_price = fallback_price
-    if order_id:
-        for _ in range(3):
-            try:
-                hist = adapter.order_history(order_id)
-                if isinstance(hist, list) and hist:
-                    last_o = hist[-1]
-                    avg_raw = last_o.get('average_price')
-                    if avg_raw and Decimal(str(avg_raw)) > 0:
-                        exec_price = Decimal(str(avg_raw))
-                    status = last_o.get('status')
-                    if status == 'REJECTED':
-                        return False, exec_price, order_id, last_o.get('status_message') or 'Broker rejected order'
-                    if status == 'COMPLETE':
-                        return True, exec_price, order_id, None
-            except Exception:
-                pass
-            time.sleep(0.2)
-    return True, exec_price, order_id or None, None
+    order_id = existing_order_id
+    if not order_id:
+        # Idempotency / Reconciliation check before placing:
+        matched = _find_broker_order_by_tag(adapter, tag)
+        if matched and matched.get('order_id'):
+            order_id = str(matched['order_id'])
+            log.info(f"Reconciled existing order {order_id} matching tag {tag}")
+
+    if not order_id:
+        order_params = {
+            'live_confirmed': True,
+            'variety': 'regular',
+            'exchange': cfg.exchange,
+            'tradingsymbol': tradingsymbol,
+            'transaction_type': tx_side,
+            'quantity': quantity,
+            'product': cfg.product,
+            'validity': 'DAY',
+            'tag': tag,
+        }
+        if is_option:
+            tick = Decimal('0.05')
+            buffer = max(cfg.slippage, Decimal('2.0'), fallback_price * Decimal('0.05'))
+            if tx_side == 'BUY':
+                limit_p = ((fallback_price + buffer) / tick).quantize(Decimal('1')) * tick
+            else:
+                raw_p = max(Decimal('0.05'), fallback_price - buffer)
+                limit_p = ((raw_p) / tick).quantize(Decimal('1')) * tick
+            order_params['order_type'] = 'LIMIT'
+            order_params['price'] = str(limit_p)
+        else:
+            order_params['order_type'] = 'MARKET'
+            order_params['market_protection'] = '-1'
+
+        try:
+            resp = adapter.place_order(**order_params)
+            order_id = str(resp.get('order_id') or '')
+        except (BrokerTransportAmbiguous, Exception) as e:
+            # Reconcile: check if order reached Zerodha despite network drop / timeout
+            matched = _find_broker_order_by_tag(adapter, tag)
+            if matched and matched.get('order_id'):
+                order_id = str(matched['order_id'])
+                log.info(f"Recovered order {order_id} matching tag {tag} after transport error: {e}")
+            else:
+                raise
+
+    if not order_id:
+        return 'REJECTED', fallback_price, 0, None, 'Broker did not return an order_id'
+
+    # Fast polling loop: check up to 3 times (0.15s each = ~0.45s) for immediate execution
+    latest = None
+    for _ in range(3):
+        latest = _sync_broker_order(adapter, order_id, fallback_price)
+        st = latest['status']
+        if st in {'COMPLETE', 'REJECTED', 'CANCELLED'}:
+            break
+        time.sleep(0.15)
+
+    if not latest:
+        latest = _sync_broker_order(adapter, order_id, fallback_price)
+
+    st = latest['status']
+    filled_qty = latest['filled_quantity']
+    avg_price = latest['average_price'] if latest['average_price'] > 0 else fallback_price
+    msg = latest['status_message']
+
+    if st == 'COMPLETE':
+        return 'COMPLETE', avg_price, filled_qty or quantity, order_id, None
+    elif st == 'REJECTED':
+        return 'REJECTED', avg_price, filled_qty, order_id, msg or 'Broker rejected order'
+    elif st == 'CANCELLED':
+        return 'CANCELLED', avg_price, filled_qty, order_id, msg or 'Broker cancelled order'
+    elif st in {'OPEN', 'PUT ORDER REQ RECEIVED', 'TRIGGER PENDING', 'VALIDATION PENDING'}:
+        if filled_qty > 0:
+            return 'PARTIALLY_FILLED', avg_price, filled_qty, order_id, None
+        return 'OPEN', avg_price, 0, order_id, None
+    else:
+        # Status could not be confirmed in this tick; keep order_id for cross-cycle tracking
+        if filled_qty > 0:
+            return 'PARTIALLY_FILLED', avg_price, filled_qty, order_id, None
+        return 'OPEN', avg_price, 0, order_id, None
 
 
 def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
@@ -476,12 +574,10 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
             d['protective_action'] = 'TRAILING_STOP_LOSS'
 
     if action and s.state in {'ACTIVE', 'ENTRY_PAUSED'}:
-        d['entry_cancelled'] = True
+        if quantity == 0 and int(d.get('entered', 0)) == 0:
+            d['entry_cancelled'] = True
         d['protective_action'] = action
-        if quantity == 0:
-            move(db, s, 'EXITING')
-        else:
-            move(db, s, 'EXITING')
+        move(db, s, 'EXITING')
         alert(db, s, action, {'symbol': resolved_tsym, 'net': str(net)})
 
     if s.state == 'ACTIVE' and clock >= cfg.stop_entry_at and d.get('entered', 0) == 0:
@@ -489,33 +585,35 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         d['protective_action'] = d.get('protective_action') or 'ENTRY_WINDOW_EXPIRED'
         move(db, s, 'ENTRY_PAUSED')
 
-    if s.state == 'ENTRY_PAUSED' and d.get('entry_cancelled') and int(d.get('quantity', 0)) == 0 and int(d.get('entered', 0)) == 0:
-        move(db, s, 'EXITING')
+    # Entry evaluation when waiting for signal or continuing an active entry order
+    active_entry = d.get('active_entry_order')
+    has_active_entry = bool(active_entry and active_entry.get('order_id'))
 
-    # Entry evaluation when waiting for signal
-    if s.state == 'ACTIVE' and not d.get('entry_cancelled') and d.get('entered', 0) == 0:
-        if live_entry_denial(cfg, account):
-            d['entry_cancelled'] = True
-            d['protective_action'] = 'LIVE_ENTRY_DISABLED'
-            move(db, s, 'ENTRY_PAUSED')
-            alert(db, s, 'LIVE_ENTRY_DISABLED')
-            s.data = json.dumps(d)
-            return
-        if fundamental_active:
-            if get_daily_lockout(db, s.user_id, today_ist):
+    if (s.state == 'ACTIVE' and not d.get('entry_cancelled') and d.get('entered', 0) == 0) or has_active_entry:
+        if not has_active_entry:
+            if live_entry_denial(cfg, account):
                 d['entry_cancelled'] = True
+                d['protective_action'] = 'LIVE_ENTRY_DISABLED'
                 move(db, s, 'ENTRY_PAUSED')
+                alert(db, s, 'LIVE_ENTRY_DISABLED')
                 s.data = json.dumps(d)
                 return
-            if time_ist < plan.open_time or time_ist >= plan.close_time:
-                d['entry_cancelled'] = True
-                d['protective_action'] = 'OUTSIDE_SESSION_HOURS'
-                move(db, s, 'ENTRY_PAUSED')
-                alert(db, s, 'OUTSIDE_SESSION_HOURS')
-                s.data = json.dumps(d)
-                return
+            if fundamental_active:
+                if get_daily_lockout(db, s.user_id, today_ist):
+                    d['entry_cancelled'] = True
+                    move(db, s, 'ENTRY_PAUSED')
+                    s.data = json.dumps(d)
+                    return
+                if time_ist < plan.open_time or time_ist >= plan.close_time:
+                    d['entry_cancelled'] = True
+                    d['protective_action'] = 'OUTSIDE_SESSION_HOURS'
+                    move(db, s, 'ENTRY_PAUSED')
+                    alert(db, s, 'OUTSIDE_SESSION_HOURS')
+                    s.data = json.dumps(d)
+                    return
 
-        if _condition_triggered(cfg, price, snap.get('st_direction')):
+        should_enter = has_active_entry or _condition_triggered(cfg, price, snap.get('st_direction'))
+        if should_enter:
             if cfg.mode == 'live':
                 if not kite_adapter or not cfg.confirm_live:
                     d['entry_cancelled'] = True
@@ -524,9 +622,11 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     alert(db, s, 'BROKER_DISCONNECTED')
                     s.data = json.dumps(d)
                     return
+                entry_tag = active_entry.get('tag') if active_entry else f"{s.id.replace('-', '')[:15]}E"
+                existing_oid = active_entry.get('order_id') if active_entry else None
                 try:
-                    ok, execution, order_id, err_msg = _execute_kite_market_order(
-                        kite_adapter, cfg, resolved_tsym, cfg.side, cfg.quantity, s.id, price
+                    st, execution, filled_qty, order_id, err_msg = _execute_kite_market_order(
+                        kite_adapter, cfg, resolved_tsym, cfg.side, cfg.quantity, s.id, price, existing_order_id=existing_oid, order_tag=entry_tag
                     )
                 except BrokerTransportAmbiguous as e:
                     record(db, s, 'order', {'state': 'AMBIGUOUS', 'side': cfg.side, 'tradingsymbol': resolved_tsym, 'mode': 'live', 'error': str(e)})
@@ -538,6 +638,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                 except BrokerError as e:
                     d['entry_cancelled'] = True
                     d['protective_action'] = f'ORDER_REJECTED: {e}'
+                    d.pop('active_entry_order', None)
                     move(db, s, 'ENTRY_PAUSED')
                     record(db, s, 'order', {'state': 'REJECTED', 'side': cfg.side, 'tradingsymbol': resolved_tsym, 'reason': str(e), 'mode': 'live'})
                     alert(db, s, 'ORDER_REJECTED', {'reason': str(e)})
@@ -550,60 +651,218 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     alert(db, s, 'AMBIGUOUS_SUBMISSION_NO_RETRY', {'error': str(e)})
                     s.data = json.dumps(d)
                     return
-                if not ok:
-                    d['entry_cancelled'] = True
-                    d['protective_action'] = err_msg or 'ORDER_REJECTED'
-                    move(db, s, 'ENTRY_PAUSED')
-                    record(db, s, 'order', {'state': 'REJECTED', 'side': cfg.side, 'tradingsymbol': resolved_tsym, 'reason': err_msg, 'mode': 'live'})
-                    alert(db, s, 'ORDER_REJECTED', {'reason': err_msg})
-                    s.data = json.dumps(d)
-                    return
+
+                if st == 'COMPLETE':
+                    filled = filled_qty or cfg.quantity
+                    prior_filled = int(d.get('entered', 0))
+                    delta_qty = filled - prior_filled
+                    d['entered'] = filled
+                    d['quantity'] = filled
+                    d['entry_price'] = str(execution)
+                    d['entry_cost'] = str(execution * Decimal(filled))
+                    d['entry_time'] = d.get('entry_time') or clock.isoformat()
+                    if prior_filled == 0:
+                        d['fees'] = str(Decimal(d['fees']) + cfg.fees_per_fill)
+                    d['broker_order_id'] = order_id
+                    d.pop('active_entry_order', None)
+                    if delta_qty > 0:
+                        record(
+                            db,
+                            s,
+                            'trade',
+                            {
+                                'side': cfg.side,
+                                'tradingsymbol': resolved_tsym,
+                                'quantity': delta_qty,
+                                'price': str(execution),
+                                'fees': str(cfg.fees_per_fill if prior_filled == 0 else '0'),
+                                'source': snap.get('source'),
+                                'mode': cfg.mode,
+                            },
+                        )
+                    record(
+                        db,
+                        s,
+                        'order',
+                        {
+                            'side': cfg.side,
+                            'tradingsymbol': resolved_tsym,
+                            'state': 'COMPLETE',
+                            'filled': filled,
+                            'quantity': cfg.quantity,
+                            'price': str(execution),
+                            'order_id': order_id,
+                            'mode': cfg.mode,
+                        },
+                    )
+                    alert(db, s, f'ENTRY_FILLED:{cfg.side}', {'symbol': resolved_tsym, 'price': str(execution), 'mode': cfg.mode})
+                elif st == 'PARTIALLY_FILLED':
+                    filled = filled_qty
+                    prior_filled = int(d.get('entered', 0))
+                    delta_qty = filled - prior_filled
+                    d['entered'] = filled
+                    d['quantity'] = filled
+                    d['entry_price'] = str(execution)
+                    d['entry_cost'] = str(execution * Decimal(filled))
+                    d['entry_time'] = d.get('entry_time') or clock.isoformat()
+                    if prior_filled == 0:
+                        d['fees'] = str(Decimal(d['fees']) + cfg.fees_per_fill)
+                    d['broker_order_id'] = order_id
+                    d['active_entry_order'] = {
+                        'order_id': order_id,
+                        'tag': entry_tag,
+                        'filled_quantity': filled,
+                        'requested_quantity': cfg.quantity,
+                        'last_sync': clock.isoformat(),
+                    }
+                    if delta_qty > 0:
+                        record(
+                            db,
+                            s,
+                            'trade',
+                            {
+                                'side': cfg.side,
+                                'tradingsymbol': resolved_tsym,
+                                'quantity': delta_qty,
+                                'price': str(execution),
+                                'fees': str(cfg.fees_per_fill if prior_filled == 0 else '0'),
+                                'source': snap.get('source'),
+                                'mode': cfg.mode,
+                            },
+                        )
+                    record(
+                        db,
+                        s,
+                        'order',
+                        {
+                            'side': cfg.side,
+                            'tradingsymbol': resolved_tsym,
+                            'state': 'PARTIALLY_FILLED',
+                            'filled': filled,
+                            'residual': cfg.quantity - filled,
+                            'quantity': cfg.quantity,
+                            'price': str(execution),
+                            'order_id': order_id,
+                            'mode': cfg.mode,
+                        },
+                    )
+                    alert(db, s, f'ENTRY_PARTIAL:{cfg.side}', {'symbol': resolved_tsym, 'filled': filled, 'total': cfg.quantity})
+                elif st == 'OPEN':
+                    if not active_entry:
+                        d['active_entry_order'] = {
+                            'order_id': order_id,
+                            'tag': entry_tag,
+                            'filled_quantity': 0,
+                            'requested_quantity': cfg.quantity,
+                            'placed_at': clock.isoformat(),
+                        }
+                        record(
+                            db,
+                            s,
+                            'order',
+                            {
+                                'side': cfg.side,
+                                'tradingsymbol': resolved_tsym,
+                                'state': 'OPEN',
+                                'filled': 0,
+                                'quantity': cfg.quantity,
+                                'price': str(execution),
+                                'order_id': order_id,
+                                'mode': cfg.mode,
+                            },
+                        )
+                elif st in {'REJECTED', 'CANCELLED'}:
+                    if int(d.get('entered', 0)) > 0:
+                        d.pop('active_entry_order', None)
+                        record(
+                            db,
+                            s,
+                            'order',
+                            {
+                                'side': cfg.side,
+                                'tradingsymbol': resolved_tsym,
+                                'state': st,
+                                'reason': err_msg or f'Order {st}',
+                                'order_id': order_id,
+                                'mode': cfg.mode,
+                            },
+                        )
+                    else:
+                        d['entry_cancelled'] = True
+                        d['protective_action'] = err_msg or f'ORDER_{st}'
+                        d.pop('active_entry_order', None)
+                        move(db, s, 'ENTRY_PAUSED')
+                        record(
+                            db,
+                            s,
+                            'order',
+                            {
+                                'side': cfg.side,
+                                'tradingsymbol': resolved_tsym,
+                                'state': st,
+                                'reason': err_msg or f'Order {st}',
+                                'order_id': order_id,
+                                'mode': cfg.mode,
+                            },
+                        )
+                        alert(db, s, f'ORDER_{st}', {'reason': err_msg or f'Order {st}'})
+                        s.data = json.dumps(d)
+                        return
             else:
                 execution = price + cfg.slippage if cfg.side == 'BUY' else max(Decimal('0.05'), price - cfg.slippage)
                 order_id = f'PAPER-{s.id[:8]}'
-
-            d['entered'] = cfg.quantity
-            d['quantity'] = cfg.quantity
-            d['entry_price'] = str(execution)
-            d['entry_cost'] = str(execution * cfg.quantity)
-            d['entry_time'] = clock.isoformat()
-            d['fees'] = str(Decimal(d['fees']) + cfg.fees_per_fill)
-            d['broker_order_id'] = order_id
-            record(
-                db,
-                s,
-                'trade',
-                {
-                    'side': cfg.side,
-                    'tradingsymbol': resolved_tsym,
-                    'quantity': cfg.quantity,
-                    'price': str(execution),
-                    'fees': str(cfg.fees_per_fill),
-                    'source': snap.get('source'),
-                    'mode': cfg.mode,
-                },
-            )
-            record(
-                db,
-                s,
-                'order',
-                {
-                    'side': cfg.side,
-                    'tradingsymbol': resolved_tsym,
-                    'state': 'COMPLETE',
-                    'filled': cfg.quantity,
-                    'quantity': cfg.quantity,
-                    'price': str(execution),
-                    'order_id': order_id,
-                    'mode': cfg.mode,
-                },
-            )
-            alert(db, s, f'ENTRY_FILLED:{cfg.side}', {'symbol': resolved_tsym, 'price': str(execution), 'mode': cfg.mode})
+                d['entered'] = cfg.quantity
+                d['quantity'] = cfg.quantity
+                d['entry_price'] = str(execution)
+                d['entry_cost'] = str(execution * cfg.quantity)
+                d['entry_time'] = clock.isoformat()
+                d['fees'] = str(Decimal(d['fees']) + cfg.fees_per_fill)
+                d['broker_order_id'] = order_id
+                record(
+                    db,
+                    s,
+                    'trade',
+                    {
+                        'side': cfg.side,
+                        'tradingsymbol': resolved_tsym,
+                        'quantity': cfg.quantity,
+                        'price': str(execution),
+                        'fees': str(cfg.fees_per_fill),
+                        'source': snap.get('source'),
+                        'mode': cfg.mode,
+                    },
+                )
+                record(
+                    db,
+                    s,
+                    'order',
+                    {
+                        'side': cfg.side,
+                        'tradingsymbol': resolved_tsym,
+                        'state': 'COMPLETE',
+                        'filled': cfg.quantity,
+                        'quantity': cfg.quantity,
+                        'price': str(execution),
+                        'order_id': order_id,
+                        'mode': cfg.mode,
+                    },
+                )
+                alert(db, s, f'ENTRY_FILLED:{cfg.side}', {'symbol': resolved_tsym, 'price': str(execution), 'mode': cfg.mode})
 
     # Exit execution when target, loss, time exit, or emergency stop triggers
     if s.state in {'EXITING', 'RECONCILING'}:
         if s.state == 'EXITING':
             move(db, s, 'RECONCILING')
+
+        # Cancel any pending entry order if one remains
+        if d.get('active_entry_order'):
+            active_eo = d.pop('active_entry_order')
+            if cfg.mode == 'live' and kite_adapter and active_eo.get('order_id'):
+                try:
+                    kite_adapter.cancel_order(variety='regular', order_id=active_eo['order_id'])
+                except Exception:
+                    pass
+
         open_qty = int(d.get('quantity', 0))
         if open_qty > 0:
             exit_side = 'SELL' if cfg.side == 'BUY' else 'BUY'
@@ -613,9 +872,12 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     alert(db, s, 'BROKER_DISCONNECTED_ON_EXIT')
                     s.data = json.dumps(d)
                     return
+                active_xo = d.get('active_exit_order')
+                exit_tag = active_xo.get('tag') if active_xo else f"{s.id.replace('-', '')[:15]}X"
+                existing_xoid = active_xo.get('order_id') if active_xo else None
                 try:
-                    ok, exec_exit, exit_oid, err_msg = _execute_kite_market_order(
-                        kite_adapter, cfg, resolved_tsym, exit_side, open_qty, s.id, price
+                    st, exec_exit, exit_filled_qty, exit_oid, err_msg = _execute_kite_market_order(
+                        kite_adapter, cfg, resolved_tsym, exit_side, open_qty, s.id, price, existing_order_id=existing_xoid, order_tag=exit_tag
                     )
                 except BrokerTransportAmbiguous as e:
                     move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
@@ -625,6 +887,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                 except BrokerError as e:
                     move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
                     d['protective_action'] = f'EXIT_REJECTED: {e}'
+                    d.pop('active_exit_order', None)
                     record(db, s, 'order', {'state': 'REJECTED', 'side': exit_side, 'tradingsymbol': resolved_tsym, 'reason': str(e), 'mode': 'live'})
                     alert(db, s, 'EXIT_ORDER_REJECTED', {'reason': str(e)})
                     s.data = json.dumps(d)
@@ -634,59 +897,187 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     alert(db, s, 'AMBIGUOUS_EXIT_NO_RETRY', {'error': str(e)})
                     s.data = json.dumps(d)
                     return
-                if not ok:
+
+                if st == 'COMPLETE':
+                    filled = exit_filled_qty or open_qty
+                    avg_in = Decimal(d['entry_cost']) / Decimal(open_qty) if open_qty else Decimal('0')
+                    pnl_step = (exec_exit - avg_in) * Decimal(filled) if cfg.side == 'BUY' else (avg_in - exec_exit) * Decimal(filled)
+                    d['quantity'] = 0
+                    d['entry_cost'] = '0'
+                    d['exit_price'] = str(exec_exit)
+                    d['closed_at'] = clock.isoformat()
+                    d['realized'] = str(Decimal(d['realized']) + pnl_step)
+                    d['fees'] = str(Decimal(d['fees']) + cfg.fees_per_fill)
+                    d.pop('active_exit_order', None)
+                    record(
+                        db,
+                        s,
+                        'trade',
+                        {
+                            'side': exit_side,
+                            'tradingsymbol': resolved_tsym,
+                            'quantity': filled,
+                            'price': str(exec_exit),
+                            'fees': str(cfg.fees_per_fill),
+                            'source': snap.get('source'),
+                            'mode': cfg.mode,
+                        },
+                    )
+                    record(
+                        db,
+                        s,
+                        'order',
+                        {
+                            'side': exit_side,
+                            'tradingsymbol': resolved_tsym,
+                            'state': 'COMPLETE',
+                            'filled': filled,
+                            'residual': 0,
+                            'price': str(exec_exit),
+                            'order_id': exit_oid,
+                            'mode': cfg.mode,
+                        },
+                    )
+                elif st == 'PARTIALLY_FILLED':
+                    filled = exit_filled_qty
+                    prior_exit_filled = active_xo.get('filled_quantity', 0) if active_xo else 0
+                    delta_qty = filled - prior_exit_filled
+                    if delta_qty > 0:
+                        avg_in = Decimal(d['entry_cost']) / Decimal(open_qty) if open_qty else Decimal('0')
+                        pnl_step = (exec_exit - avg_in) * Decimal(delta_qty) if cfg.side == 'BUY' else (avg_in - exec_exit) * Decimal(delta_qty)
+                        d['quantity'] = open_qty - delta_qty
+                        d['entry_cost'] = str(avg_in * Decimal(d['quantity']))
+                        d['realized'] = str(Decimal(d['realized']) + pnl_step)
+                        record(
+                            db,
+                            s,
+                            'trade',
+                            {
+                                'side': exit_side,
+                                'tradingsymbol': resolved_tsym,
+                                'quantity': delta_qty,
+                                'price': str(exec_exit),
+                                'fees': '0',
+                                'source': snap.get('source'),
+                                'mode': cfg.mode,
+                            },
+                        )
+                        record(
+                            db,
+                            s,
+                            'order',
+                            {
+                                'side': exit_side,
+                                'tradingsymbol': resolved_tsym,
+                                'state': 'PARTIALLY_FILLED',
+                                'filled': filled,
+                                'residual': open_qty - delta_qty,
+                                'price': str(exec_exit),
+                                'order_id': exit_oid,
+                                'mode': cfg.mode,
+                            },
+                        )
+                    d['active_exit_order'] = {
+                        'order_id': exit_oid,
+                        'tag': exit_tag,
+                        'filled_quantity': filled,
+                        'requested_quantity': open_qty,
+                        'last_sync': clock.isoformat(),
+                    }
+                    s.data = json.dumps(d)
+                    return
+                elif st == 'OPEN':
+                    if not active_xo:
+                        d['active_exit_order'] = {
+                            'order_id': exit_oid,
+                            'tag': exit_tag,
+                            'filled_quantity': 0,
+                            'requested_quantity': open_qty,
+                            'placed_at': clock.isoformat(),
+                        }
+                        record(
+                            db,
+                            s,
+                            'order',
+                            {
+                                'side': exit_side,
+                                'tradingsymbol': resolved_tsym,
+                                'state': 'OPEN',
+                                'filled': 0,
+                                'quantity': open_qty,
+                                'price': str(exec_exit),
+                                'order_id': exit_oid,
+                                'mode': cfg.mode,
+                            },
+                        )
+                    s.data = json.dumps(d)
+                    return
+                elif st in {'REJECTED', 'CANCELLED'}:
                     move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
-                    d['protective_action'] = err_msg or 'EXIT_ORDER_REJECTED'
-                    alert(db, s, 'EXIT_ORDER_REJECTED')
+                    d['protective_action'] = f'EXIT_{st}: {err_msg}'
+                    d.pop('active_exit_order', None)
+                    record(
+                        db,
+                        s,
+                        'order',
+                        {
+                            'side': exit_side,
+                            'tradingsymbol': resolved_tsym,
+                            'state': st,
+                            'reason': err_msg or f'Exit {st}',
+                            'order_id': exit_oid,
+                            'mode': cfg.mode,
+                        },
+                    )
+                    alert(db, s, f'EXIT_ORDER_{st}', {'reason': err_msg or f'Exit {st}'})
                     s.data = json.dumps(d)
                     return
             else:
                 exec_exit = max(Decimal('0.05'), price - cfg.slippage) if exit_side == 'SELL' else price + cfg.slippage
                 exit_oid = f'PAPER-EXIT-{s.id[:8]}'
-
-            avg_in = Decimal(d['entry_cost']) / open_qty
-            pnl_step = (exec_exit - avg_in) * open_qty if cfg.side == 'BUY' else (avg_in - exec_exit) * open_qty
-            d['quantity'] = 0
-            d['entry_cost'] = '0'
-            d['exit_price'] = str(exec_exit)
-            d['closed_at'] = clock.isoformat()
-            d['realized'] = str(Decimal(d['realized']) + pnl_step)
-            d['fees'] = str(Decimal(d['fees']) + cfg.fees_per_fill)
-            record(
-                db,
-                s,
-                'trade',
-                {
-                    'side': exit_side,
-                    'tradingsymbol': resolved_tsym,
-                    'quantity': open_qty,
-                    'price': str(exec_exit),
-                    'fees': str(cfg.fees_per_fill),
-                    'source': snap.get('source'),
-                    'mode': cfg.mode,
-                },
-            )
-            record(
-                db,
-                s,
-                'order',
-                {
-                    'side': exit_side,
-                    'tradingsymbol': resolved_tsym,
-                    'state': 'COMPLETE',
-                    'filled': open_qty,
-                    'residual': 0,
-                    'price': str(exec_exit),
-                    'order_id': exit_oid,
-                    'mode': cfg.mode,
-                },
-            )
+                avg_in = Decimal(d['entry_cost']) / open_qty
+                pnl_step = (exec_exit - avg_in) * open_qty if cfg.side == 'BUY' else (avg_in - exec_exit) * open_qty
+                d['quantity'] = 0
+                d['entry_cost'] = '0'
+                d['exit_price'] = str(exec_exit)
+                d['closed_at'] = clock.isoformat()
+                d['realized'] = str(Decimal(d['realized']) + pnl_step)
+                d['fees'] = str(Decimal(d['fees']) + cfg.fees_per_fill)
+                record(
+                    db,
+                    s,
+                    'trade',
+                    {
+                        'side': exit_side,
+                        'tradingsymbol': resolved_tsym,
+                        'quantity': open_qty,
+                        'price': str(exec_exit),
+                        'fees': str(cfg.fees_per_fill),
+                        'source': snap.get('source'),
+                        'mode': cfg.mode,
+                    },
+                )
+                record(
+                    db,
+                    s,
+                    'order',
+                    {
+                        'side': exit_side,
+                        'tradingsymbol': resolved_tsym,
+                        'state': 'COMPLETE',
+                        'filled': open_qty,
+                        'residual': 0,
+                        'price': str(exec_exit),
+                        'order_id': exit_oid,
+                        'mode': cfg.mode,
+                    },
+                )
 
         move(db, s, reconcile(int(d['quantity']), int(d['quantity']), False, False))
         final_net = Decimal(d['realized']) - Decimal(d['fees'])
         if s.state == 'COMPLETED':
             d['closed_at'] = d.get('closed_at') or clock.isoformat()
-            if d.get('entered', 0) == 0 or d.get('entry_cancelled'):
+            if int(d.get('entered', 0)) == 0:
                 d['outcome'] = 'CANCELLED'
             else:
                 d['outcome'] = 'PROFIT' if final_net > 0 else 'LOSS' if final_net < 0 else 'BREAKEVEN'
