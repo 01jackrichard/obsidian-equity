@@ -91,13 +91,22 @@ class ExecutionManager:
         self.last_lease_attempt = now
         try:
             res = self.client.acquire_execution_lease()
-            if res.get('status') == 'ACTIVE' and res.get('is_fenced_leader'):
+            if res.get('acquired') or (res.get('status') == 'ACTIVE' and res.get('is_fenced_leader')):
                 self.has_lease = True
-                self.lease_expires_at = now + float(res.get('lease_duration_seconds', 30.0))
+                exp_str = res.get('expires_at')
+                if exp_str:
+                    try:
+                        from datetime import datetime
+                        exp_dt = datetime.fromisoformat(exp_str)
+                        self.lease_expires_at = exp_dt.timestamp()
+                    except Exception:
+                        self.lease_expires_at = now + float(res.get('lease_duration_seconds', 30.0))
+                else:
+                    self.lease_expires_at = now + float(res.get('lease_duration_seconds', 30.0))
                 return True
             else:
                 if self.has_lease:
-                    log.warning(f"Execution lease lost: {res.get('message')}")
+                    log.warning(f"Execution lease lost: {res.get('reason') or res.get('message')}")
                 self.has_lease = False
                 return False
         except Exception as e:
@@ -114,10 +123,29 @@ class ExecutionManager:
         self.start_time = time.time()
         import os
         os.environ['AGENT_DEVICE_ID'] = self.config.device_id
+        if self.config.database_url:
+            os.environ['DATABASE_URL'] = self.config.database_url
+            try:
+                import app.db
+                from sqlalchemy import create_engine
+                is_sqlite = self.config.database_url.startswith('sqlite')
+                new_engine = create_engine(
+                    self.config.database_url,
+                    pool_pre_ping=True,
+                    connect_args={'check_same_thread': False} if is_sqlite else {},
+                )
+                app.db.engine = new_engine
+                app.db.SessionLocal.configure(bind=new_engine)
+                log.info(f"ExecutionManager bound app.db to configured DATABASE_URL")
+            except Exception as e:
+                log.warning(f"Could not bind app.db to configured DATABASE_URL: {e}")
         log.info(f"Starting Matrix Market Execution Agent on {self.config.device_name} (ID: {self.config.device_id[:12]}...)")
 
         # 1. Start background heartbeat
         self.heartbeat.start()
+
+        # 2. Acquire initial execution lease
+        self._ensure_lease()
 
         # 2. Setup WebSocket feed if API credentials exist
         if self.config.use_websocket and self.config.kite_api_key and self.config.kite_api_secret:

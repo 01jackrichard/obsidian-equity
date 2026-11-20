@@ -207,6 +207,7 @@ def agent_heartbeat(
         'device_status': device.get('status', 'STANDBY'),
         'is_active_owner': is_active_owner,
         'lease_expires_at': lease.get('expires_at'),
+        'device': {'is_active': device.get('status') in {'ACTIVE', 'ONLINE'}},
         'server_time': now(),
     }
 
@@ -256,8 +257,11 @@ def acquire_lease(
 
     return {
         'acquired': True,
+        'status': 'ACTIVE',
+        'is_fenced_leader': True,
         'fencing_token': new_token,
         'expires_at': expires_at,
+        'lease_duration_seconds': 30.0,
         'active_device_id': device_id,
     }
 

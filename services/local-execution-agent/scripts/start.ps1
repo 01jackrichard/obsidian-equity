@@ -9,6 +9,7 @@ Set-Location $AgentDir
 
 $PidFile = Join-Path $AgentDir "agent.pid"
 $LogFile = Join-Path $AgentDir "logs\agent_service.log"
+$ErrFile = Join-Path $AgentDir "logs\agent_error.log"
 
 # Check if already running
 if (Test-Path $PidFile) {
@@ -43,7 +44,7 @@ $ApiDir = Join-Path (Split-Path -Parent $AgentDir) "api"
 $env:PYTHONPATH = "$AgentDir;$ApiDir"
 
 # Start background process
-$Process = Start-Process -FilePath $VenvPython -ArgumentList "-m", "agent.main", "--run" -WorkingDirectory $AgentDir -RedirectStandardOutput $LogFile -RedirectStandardError $LogFile -PassThru -WindowStyle Hidden
+$Process = Start-Process -FilePath $VenvPython -ArgumentList "-m", "agent.main", "--run" -WorkingDirectory $AgentDir -RedirectStandardOutput $LogFile -RedirectStandardError $ErrFile -PassThru -WindowStyle Hidden
 
 $Process.Id | Out-File -FilePath $PidFile -Encoding ascii
 

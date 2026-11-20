@@ -140,6 +140,11 @@ def load_agent_config(root_dir: Optional[Path] = None) -> AgentConfig:
     use_websocket = bool(raw_config.get('use_websocket', True))
     use_gtt_safety = bool(raw_config.get('use_gtt_safety', True))
     
+    if database_url and 'DATABASE_URL' not in os.environ:
+        os.environ['DATABASE_URL'] = database_url
+    if fernet_key and 'ENCRYPTION_KEY' not in os.environ:
+        os.environ['ENCRYPTION_KEY'] = fernet_key
+        
     config = AgentConfig(
         base_dir=base_dir,
         config_dir=config_dir,

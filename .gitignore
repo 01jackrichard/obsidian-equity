@@ -43,6 +43,8 @@ services/local-execution-agent/logs/
 *.enc
 device_id.txt
 agent.lock
+*.pid
+agent.pid
 
 # OS & Editor
 .DS_Store
