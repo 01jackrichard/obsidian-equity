@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import math
 import threading
 import time
@@ -23,6 +24,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 from zoneinfo import ZoneInfo
+
+log = logging.getLogger('hermes.market')
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -38,6 +41,17 @@ from .schemas import Candle
 
 IST = ZoneInfo('Asia/Kolkata')
 router = APIRouter(prefix='/api/market', tags=['Market Feed'])
+
+_ACTIVE_WEBSOCKET_FEED = None
+
+def set_websocket_feed(feed):
+    """Registers an active KiteTicker WebSocket feed instance."""
+    global _ACTIVE_WEBSOCKET_FEED
+    _ACTIVE_WEBSOCKET_FEED = feed
+
+def get_websocket_feed():
+    """Returns the registered active KiteTicker WebSocket feed instance, if any."""
+    return _ACTIVE_WEBSOCKET_FEED
 
 FO_LOTS = {item['symbol']: item['lot_size'] for item in FO_218_CONSTITUENTS}
 NIFTY50_SET = {item['symbol'] for item in NIFTY_50_CONSTITUENTS}
@@ -425,15 +439,36 @@ def _kite_try_snapshot(
         lot_size = int(target_row.get('lot_size') or 1)
         tick_size = str(target_row.get('tick_size') or '0.05')
         instrument_key = f'{exchange}:{tsym}'
-        q_resp = adapter.quote([instrument_key])
-        q_item = q_resp.get(instrument_key)
-        if not q_item:
-            return None
 
-        ltp = Decimal(str(q_item.get('last_price') or 0))
-        ohlc = q_item.get('ohlc') or {}
-        prev_close = Decimal(str(ohlc.get('close') or ltp))
-        pct_change = round(float(((ltp - prev_close) / prev_close) * Decimal('100')), 2) if prev_close > 0 else 0.0
+        # WebSocket-first check with automatic REST fallback
+        ws_feed = get_websocket_feed()
+        if ws_feed:
+            try:
+                ws_feed.subscribe([token])
+            except Exception:
+                pass
+        ws_ltp = ws_feed.get_ltp(token, max_age_seconds=5.0) if ws_feed else None
+
+        if ws_ltp is not None:
+            ltp = Decimal(str(ws_ltp))
+            prev_close = ltp
+            pct_change = 0.0
+            volume = 0
+            oi = 0
+            source_tag = 'ZERODHA_KITE_WS'
+        else:
+            q_resp = adapter.quote([instrument_key])
+            q_item = q_resp.get(instrument_key)
+            if not q_item:
+                return None
+
+            ltp = Decimal(str(q_item.get('last_price') or 0))
+            ohlc = q_item.get('ohlc') or {}
+            prev_close = Decimal(str(ohlc.get('close') or ltp))
+            pct_change = round(float(((ltp - prev_close) / prev_close) * Decimal('100')), 2) if prev_close > 0 else 0.0
+            volume = int(q_item.get('volume') or 0)
+            oi = int(q_item.get('oi') or 0)
+            source_tag = 'ZERODHA_KITE_LIVE'
 
         bars: list[dict] = []
         k_interval, lookback_days = KITE_INTERVAL_MAP.get(interval, ('5minute', 10))
@@ -464,10 +499,10 @@ def _kite_try_snapshot(
             'price': float(ltp),
             'prev_close': float(prev_close),
             'pct_change': pct_change,
-            'volume': int(q_item.get('volume') or 0),
-            'oi': int(q_item.get('oi') or 0),
+            'volume': volume,
+            'oi': oi,
             'bars': bars,
-            'source': 'ZERODHA_KITE_LIVE',
+            'source': source_tag,
             'kite_connected': True,
         }
     except Exception:
@@ -484,6 +519,7 @@ def get_live_market_snapshot(
     kite_adapter: KiteAdapter | None = None,
     atr_period: int = 10,
     st_multiplier: Decimal = Decimal('3'),
+    require_broker_feed: bool = False,
 ) -> dict:
     """Resolve live price, bars, Supertrend overlay, lot size, and source for any supported market/symbol."""
     sym_up = symbol.strip().upper()
@@ -501,8 +537,8 @@ def get_live_market_snapshot(
     kite_data = _kite_try_snapshot(kite_adapter, exchange, sym_up, interval, market, expiry, strike, option_type)
     if kite_data and kite_data['price'] > 0:
         bars = kite_data['bars']
-        # Fallback candles from Yahoo if Kite subscription doesn't include Historical API
-        if len(bars) < 15:
+        # Fallback candles from Yahoo ONLY for paper/preview if Kite subscription doesn't include Historical API
+        if len(bars) < 15 and not require_broker_feed:
             y_snap = _fetch_public_market_data(market, sym_up, interval, expiry, strike, option_type)
             if y_snap and y_snap.get('bars'):
                 bars = y_snap['bars']
@@ -519,6 +555,36 @@ def get_live_market_snapshot(
             'supertrend_value': str(st_val) if st_val is not None else None,
             'sma20': str(sma20) if sma20 is not None else None,
             'feed_ok': True,
+            'fetched_at': datetime.now(timezone.utc).isoformat(),
+        }
+
+    # Strict live execution safety: NEVER allow third-party Yahoo / Google prices to drive live orders
+    if require_broker_feed:
+        log.warning(f"Live trading requires direct broker feed for {sym_up} ({exchange}); third-party fallback rejected.")
+        return {
+            'market': market,
+            'exchange': exchange,
+            'symbol': sym_up,
+            'tradingsymbol': sym_up,
+            'interval': interval,
+            'price': None,
+            'prev_close': None,
+            'pct_change': None,
+            'volume': None,
+            'lot_size': _default_lot_size(market, sym_up),
+            'tick_size': _default_tick_size(market, sym_up),
+            'expiry': expiry,
+            'strike': strike,
+            'option_type': option_type,
+            'bars': [],
+            'supertrend': [],
+            'signal': 'UNAVAILABLE',
+            'st_direction': None,
+            'supertrend_value': None,
+            'sma20': None,
+            'feed_ok': False,
+            'source': 'NO_BROKER_FEED',
+            'error': 'Live trading requires verified broker prices; public third-party fallback disabled for live mode',
             'fetched_at': datetime.now(timezone.utc).isoformat(),
         }
 

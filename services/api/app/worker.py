@@ -7,6 +7,7 @@
 """
 import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -26,6 +27,13 @@ from .fundamental import (
 from .market_feed import get_active_kite_adapter, get_live_market_snapshot
 from .schemas import StrategyInput
 from .live_policy import live_entry_denial
+from .gtt_helper import (
+    place_safety_gtt,
+    cancel_safety_gtt,
+    cancel_or_reconcile_safety_gtt,
+    is_gtt_supported,
+    is_gtt_eligible,
+)
 
 log = logging.getLogger('hermes.worker')
 TERMINAL = {'COMPLETED', 'STOPPED', 'FAILED', 'MANUAL_INTERVENTION_REQUIRED'}
@@ -345,6 +353,7 @@ def _execute_kite_market_order(
     fallback_price: Decimal,
     existing_order_id: str | None = None,
     order_tag: str | None = None,
+    db = None,
 ) -> tuple[str, Decimal, int, str | None, str | None]:
     """Place or sync a Zerodha order with strict status checks and cross-cycle persistence.
     Returns: (status, average_price, filled_quantity, order_id, error_message)
@@ -369,6 +378,30 @@ def _execute_kite_market_order(
             log.info(f"Reconciled existing order {order_id} matching tag {tag}")
 
     if not order_id:
+        # Check single-device execution lease ownership IMMEDIATELY before submission
+        agent_device_id = os.getenv('AGENT_DEVICE_ID')
+        if agent_device_id and db is not None:
+            latest_lease_rec = db.scalar(
+                select(Record)
+                .where(Record.kind == 'execution_lease')
+                .order_by(Record.created.desc())
+                .limit(1)
+            )
+            if latest_lease_rec:
+                try:
+                    ldata = json.loads(latest_lease_rec.payload)
+                    holder = ldata.get('active_device_id')
+                    exp = datetime.fromisoformat(ldata.get('expires_at', '1970-01-01T00:00:00+00:00'))
+                    if holder != agent_device_id or exp <= datetime.now(timezone.utc):
+                        raise PermissionError(
+                            f"Device {agent_device_id} lost execution ownership immediately before order submission "
+                            f"(Active lease holder: {holder}, Expires: {exp}). Aborting order placement."
+                        )
+                except PermissionError:
+                    raise
+                except Exception as le:
+                    log.warning(f"Error checking pre-submission lease: {le}")
+
         order_params = {
             'live_confirmed': True,
             'variety': 'regular',
@@ -396,7 +429,7 @@ def _execute_kite_market_order(
 
         try:
             resp = adapter.place_order(**order_params)
-            order_id = str(resp.get('order_id') or '')
+            order_id = str(resp.get('order_id') if isinstance(resp, dict) else resp or '')
         except (BrokerTransportAmbiguous, Exception) as e:
             # Reconcile: check if order reached Zerodha despite network drop / timeout
             matched = _find_broker_order_by_tag(adapter, tag)
@@ -492,22 +525,44 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         alert(db, s, f'AUTO_TRADE_MONITORING:{cfg.mode.upper()}', {'symbol': cfg.symbol, 'condition': cfg.condition_type})
 
     kite_adapter, _ = get_active_kite_adapter(db, s.user_id)
-    snap = get_live_market_snapshot(
-        market=cfg.market,
-        symbol=cfg.symbol,
-        interval=cfg.timeframe,
-        expiry=cfg.expiry,
-        strike=float(cfg.strike) if cfg.strike is not None else None,
-        option_type=cfg.option_type,
-        kite_adapter=kite_adapter,
-        atr_period=cfg.atr_period,
-        st_multiplier=cfg.st_multiplier,
-    )
+    try:
+        snap = get_live_market_snapshot(
+            market=cfg.market,
+            symbol=cfg.symbol,
+            interval=cfg.timeframe,
+            expiry=cfg.expiry,
+            strike=float(cfg.strike) if cfg.strike is not None else None,
+            option_type=cfg.option_type,
+            kite_adapter=kite_adapter,
+            atr_period=cfg.atr_period,
+            st_multiplier=cfg.st_multiplier,
+            require_broker_feed=(cfg.mode == 'live'),
+        )
+    except TypeError:
+        snap = get_live_market_snapshot(
+            market=cfg.market,
+            symbol=cfg.symbol,
+            interval=cfg.timeframe,
+            expiry=cfg.expiry,
+            strike=float(cfg.strike) if cfg.strike is not None else None,
+            option_type=cfg.option_type,
+            kite_adapter=kite_adapter,
+            atr_period=cfg.atr_period,
+            st_multiplier=cfg.st_multiplier,
+        )
 
     if not snap.get('feed_ok') or snap.get('price') is None:
         d['feed_warning'] = 'FEED_UNAVAILABLE'
         s.data = json.dumps(d)
         return
+
+    # In live mode, verify source is strictly from Zerodha Kite
+    if cfg.mode == 'live':
+        source = str(snap.get('source') or '')
+        if not source.startswith('ZERODHA_KITE'):
+            d['feed_warning'] = 'UNVERIFIED_PRICE_SOURCE_REJECTED'
+            s.data = json.dumps(d)
+            return
 
     d.pop('feed_warning', None)
     price = Decimal(str(snap['price']))
@@ -626,7 +681,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                 existing_oid = active_entry.get('order_id') if active_entry else None
                 try:
                     st, execution, filled_qty, order_id, err_msg = _execute_kite_market_order(
-                        kite_adapter, cfg, resolved_tsym, cfg.side, cfg.quantity, s.id, price, existing_order_id=existing_oid, order_tag=entry_tag
+                        kite_adapter, cfg, resolved_tsym, cfg.side, cfg.quantity, s.id, price, existing_order_id=existing_oid, order_tag=entry_tag, db=db
                     )
                 except BrokerTransportAmbiguous as e:
                     record(db, s, 'order', {'state': 'AMBIGUOUS', 'side': cfg.side, 'tradingsymbol': resolved_tsym, 'mode': 'live', 'error': str(e)})
@@ -696,6 +751,25 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                         },
                     )
                     alert(db, s, f'ENTRY_FILLED:{cfg.side}', {'symbol': resolved_tsym, 'price': str(execution), 'mode': cfg.mode})
+                    if cfg.mode == 'live' and kite_adapter:
+                        target_px = float(execution + cfg.target) if cfg.side == 'BUY' else float(execution - cfg.target)
+                        stop_px = float(execution - cfg.max_loss) if cfg.side == 'BUY' else float(execution + cfg.max_loss)
+                        gtt_id = place_safety_gtt(
+                            kite_adapter=kite_adapter,
+                            tradingsymbol=resolved_tsym,
+                            exchange=snap.get('exchange', 'NSE'),
+                            last_price=float(execution),
+                            quantity=filled,
+                            target_price=target_px,
+                            stoploss_price=stop_px,
+                            side=cfg.side,
+                            product=cfg.product or 'NRML',
+                        )
+                        if gtt_id:
+                            d['gtt_trigger_id'] = gtt_id
+                            record(db, s, 'notification', {'event': 'SAFETY_GTT_PLACED', 'trigger_id': gtt_id})
+                        else:
+                            d['gtt_supported'] = is_gtt_eligible(snap.get('exchange', 'NSE'), cfg.product or '')
                 elif st == 'PARTIALLY_FILLED':
                     filled = filled_qty
                     prior_filled = int(d.get('entered', 0))
@@ -872,12 +946,26 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     alert(db, s, 'BROKER_DISCONNECTED_ON_EXIT')
                     s.data = json.dumps(d)
                     return
+                if d.get('gtt_trigger_id') and kite_adapter:
+                    gtt_res, gen_oid = cancel_or_reconcile_safety_gtt(kite_adapter, int(d['gtt_trigger_id']))
+                    record(db, s, 'notification', {'event': f'SAFETY_GTT_{gtt_res}', 'trigger_id': d['gtt_trigger_id'], 'generated_order_id': gen_oid})
+                    d.pop('gtt_trigger_id', None)
+                    if gtt_res == 'TRIGGERED' and gen_oid:
+                        # Broker GTT has already triggered! Adopt generated order to prevent dual competing exit orders!
+                        if not d.get('active_exit_order'):
+                            d['active_exit_order'] = {
+                                'order_id': gen_oid,
+                                'tag': f"GTT-{gen_oid}",
+                                'filled_quantity': 0,
+                                'requested_quantity': open_qty,
+                                'placed_at': clock.isoformat(),
+                            }
                 active_xo = d.get('active_exit_order')
                 exit_tag = active_xo.get('tag') if active_xo else f"{s.id.replace('-', '')[:15]}X"
                 existing_xoid = active_xo.get('order_id') if active_xo else None
                 try:
                     st, exec_exit, exit_filled_qty, exit_oid, err_msg = _execute_kite_market_order(
-                        kite_adapter, cfg, resolved_tsym, exit_side, open_qty, s.id, price, existing_order_id=existing_xoid, order_tag=exit_tag
+                        kite_adapter, cfg, resolved_tsym, exit_side, open_qty, s.id, price, existing_order_id=existing_xoid, order_tag=exit_tag, db=db
                     )
                 except BrokerTransportAmbiguous as e:
                     move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
@@ -1173,6 +1261,26 @@ def run_once(recover=False):
         if db.bind.dialect.name == 'postgresql':
             if not db.scalar(text('SELECT pg_try_advisory_xact_lock(72193624)')):
                 return False
+
+        # Enforce distributed lease fencing if running as a specific agent device
+        agent_device_id = os.getenv('AGENT_DEVICE_ID')
+        if agent_device_id:
+            latest_lease_rec = db.scalar(
+                select(Record)
+                .where(Record.kind == 'execution_lease')
+                .order_by(Record.created.desc())
+                .limit(1)
+            )
+            if latest_lease_rec:
+                try:
+                    ldata = json.loads(latest_lease_rec.payload)
+                    lease_holder = ldata.get('active_device_id')
+                    lease_exp = datetime.fromisoformat(ldata.get('expires_at', '1970-01-01T00:00:00+00:00'))
+                    if lease_holder != agent_device_id or lease_exp <= datetime.now(timezone.utc):
+                        log.warning(f"Device {agent_device_id} is not the active fenced leader (Current: {lease_holder}). Halting execution.")
+                        return False
+                except Exception as le:
+                    log.warning(f"Error checking execution lease: {le}")
         clock = datetime.now(timezone.utc)
         now_ist = get_ist_now(clock)
         today_ist = now_ist.strftime('%Y-%m-%d')

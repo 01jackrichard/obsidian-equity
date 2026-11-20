@@ -33,6 +33,7 @@ import SecuritySettings from './security-settings';
 import ZerodhaPage from './zerodha-page';
 import SettingsPage from './settings-page';
 import PersonalisedDashboard from './personalised-dashboard';
+import ExecutionNodesPage from './execution-nodes';
 
 const TERMINAL_STATES = new Set([
   'COMPLETED',
@@ -753,6 +754,11 @@ export default function Workspace({ slug }: { slug: string }) {
     slug === 'audit-logs'
   ) {
     return <SettingsPage />;
+  }
+
+  // Dedicated Execution Node Page
+  if (slug === 'devices' || slug === 'execution-nodes') {
+    return <ExecutionNodesPage />;
   }
 
   // Personalised Master Dashboard
