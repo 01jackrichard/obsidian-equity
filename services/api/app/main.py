@@ -466,6 +466,9 @@ app.include_router(fundamental_router)
 from .scanners import router as scanners_router
 app.include_router(scanners_router)
 
+from .agent_api import router as agent_router
+app.include_router(agent_router)
+
 @app.post('/api/sessions/kill-switch')
 @app.post('/api/positions/square-off-all')
 def emergency_kill_switch_all(user=Depends(writer), db=Depends(get_db)):

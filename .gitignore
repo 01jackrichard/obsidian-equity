@@ -1,11 +1,19 @@
+# Environment and dependencies
 .env
+.env.local
+.env.*
+!.env.example
 .deps/
 node_modules/
 .next/
 __pycache__/
 .pytest_cache/
+*.pyc
+*.pyo
+*.pyd
 *.db
 *.log
+logs/
 backups/
 .tools/
 playwright-report/
@@ -14,11 +22,8 @@ test-results/
 .hypothesis/
 *.tsbuildinfo
 .venv/
-.env.local
 
-# Credentials, local tooling, database sidecars and throwaway analysis
-.env.*
-!.env.example
+# Credentials, certificates and keys
 *.pem
 *.key
 *.p12
@@ -27,5 +32,22 @@ test-results/
 *.sqlite3
 *.db-*
 *.db.*
-.tools/
 *.before
+
+# Local Execution Agent runtime state & sensitive files
+services/local-execution-agent/config/credentials.enc
+services/local-execution-agent/config/config.json
+services/local-execution-agent/config/device_id.txt
+services/local-execution-agent/config/*.enc
+services/local-execution-agent/logs/
+*.enc
+device_id.txt
+agent.lock
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

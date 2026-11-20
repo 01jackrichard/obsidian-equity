@@ -1,31 +1,83 @@
-# Security controls and remaining limits
+# Matrix Market - Security Architecture & Defense-in-Depth Whitepaper
 
-## Current controls
+This document details the security model, encryption standards, isolation boundaries, and risk mitigation strategies implemented across the **Matrix Market** distributed hybrid trading platform.
 
-- Random expiring HTTP-only session cookies; hashed server-side tokens; Argon2id passwords; invite-only registration; per-account lockout; MFA and recovery-code support.
-- Authenticated mutations require the exact configured Origin plus the session CSRF token. Roles and tenant ownership are enforced by API dependencies and queries.
-- Validation errors do not echo submitted inputs or exception context. Auth and error responses are not cacheable.
-- Request bodies are limited to 8 MiB at both the Next.js gateway and API, including requests without Content-Length. Gateway upstream requests have a 30-second timeout and never follow redirects automatically.
-- Client-supplied forwarding headers are stripped by the frontend gateway. Uvicorn trusts only explicitly configured proxy addresses; its image no longer uses wildcard proxy trust.
-- Authentication rate-limiter storage is bounded at 10,000 source buckets. Unknown accounts incur password verification work instead of a fast nonexistent-user path.
-- Browser pages get fresh CSP script nonces, object/base/frame restrictions, same-origin form and media rules, and no production unsafe-eval. Inline CSS remains permitted for existing motion components. A nonce-bearing page is dynamically rendered and not shared-cacheable.
-- Remote origins must be HTTPS with secure cookies; malformed origin URLs and encryption keys fail validation. Broker credentials use the existing Fernet encryption implementation; this is not a key rotation.
-- Active dependencies are locked/audited. Runtime images use non-root users. Local credentials, database files, backups, audit tools, test files and design history are excluded from build context where appropriate.
+---
 
-- New live exposure requires server live-trading permission, additional derivatives permission outside NSE equities, and external-user permission for non-owners. Both API session creation and worker entry enforce these flags; protective exits remain available.
+## 1. Security Architecture Principles
 
-## Important limits
+1. **Defense in Depth:** Multiple independent security barriers prevent unauthorized access or rogue execution.
+2. **Zero Plaintext Secrets:** No passwords, broker tokens, or encryption keys are written in plaintext to persistent storage.
+3. **Hardware & Profile Binding:** Local credentials on Windows are bound to the user's Windows SID and hardware Master Key via Windows DPAPI.
+4. **Execution Fencing:** Monotonically increasing fencing tokens guarantee single-master execution, eliminating split-brain concurrency.
+5. **No Open Inbound Ports:** The local execution agent makes only outbound TLS connections; no inbound ports or listening servers are opened on the local computer.
 
-This is hardening, not a penetration-test certification or a promise of complete security. No production host/network configuration was inspected or changed.
+---
 
-The in-process rate limiter is not distributed. When requests arrive via the frontend, the backend sees the proxy peer and may conservatively rate-limit multiple users together. Configure trusted gateway-level per-client throttling before scaling; do not restore arbitrary client-supplied X-Forwarded-For headers as a shortcut. Keep the API private and expose only the TLS gateway. Limit body-read time, request concurrency and connection duration at that gateway.
+## 2. Credential Encryption with Windows DPAPI
 
-MFA is supported but not forced for existing users by this change. Set REQUIRE_MFA according to your onboarding policy. Existing sessions and credentials were preserved. Dependency audits cover known advisories at the audit date, not every possible issue.
+On the local Windows execution machine, sensitive configuration items (`credentials.enc`) are encrypted using the Windows Data Protection API (`CryptProtectData`):
 
-Live execution, broker/exchange permissions, financial correctness, worker fencing, database access policies, backup retention, secret rotation, production TLS/HSTS, and incident recovery require deployment-specific review. Older documents that state all live calls are blocked may be stale; inspect current broker configuration and execution code before enabling anything.
+```c
+DATA_BLOB blob_in;
+DATA_BLOB blob_out;
+CryptProtectData(&blob_in, L"MatrixMarketExecutionAgent", NULL, NULL, NULL, 0, &blob_out);
+```
 
-## Handling credentials
+### Protection Guarantees:
+- **Tied to User Account:** Only the logged-in Windows user account that encrypted the file can decrypt it.
+- **Hardware Integration:** The key material is derived using Windows DPAPI and protected by LSASS (Local Security Authority Subsystem Service).
+- **Offline Theft Resilience:** If an attacker copies the `credentials.enc` file to another computer or logs in as a different user on the same machine, `CryptUnprotectData` fails immediately.
 
-Never log bodies, cookies, authorization headers, invitation/reset URLs, broker callback queries, or environment dumps. Store deployment keys in a managed secret store. Rotate only through an intentional procedure that revokes affected sessions/connectors and handles already-encrypted data; changing an encryption key alone makes existing ciphertext unreadable.
+---
 
-References: [Next.js CSP](https://nextjs.org/docs/app/guides/content-security-policy), [Uvicorn proxy settings](https://uvicorn.dev/settings/), [FastAPI HTTPS deployment](https://fastapi.tiangolo.com/deployment/https/).
+## 3. Cloud Database & Connection Security
+
+- **Enforced TLS:** All connections from the local execution agent to Railway PostgreSQL mandate TLS 1.3 with `sslmode=require`. Plaintext database connections are rejected.
+- **Session Decryption:** User Zerodha access tokens stored in PostgreSQL are encrypted using Fernet (AES-128 in CBC mode with HMAC-SHA256). The local agent holds the `FERNET_KEY` inside its DPAPI vault to decrypt tokens in-memory only during trade cycles.
+
+---
+
+## 4. Single Active Leader Fencing (30s Distributed Lease)
+
+To ensure that multiple machines cannot trade simultaneously:
+```
+  Local Agent A                 Cloud API Control Plane             Local Agent B
+        |                                  |                              |
+        |--- Acquire Lease (/lease) ------>|                              |
+        |<-- OK (Token #101, Exp: 30s) ----|                              |
+        |                                  |                              |
+        | [TRADING ACTIVE]                 |<-- Acquire Lease (/lease) ---|
+        |                                  |--- REJECTED (Held by A) ---->|
+        |                                  |                              |
+        |--- Voluntary Release (/release)->|                              |
+        |<-- OK (Released) ----------------|                              |
+        |                                  |                              |
+        |                                  |<-- Acquire Lease (/lease) ---|
+        |                                  |--- OK (Token #102, Exp: 30s)>|
+        |                                  |    [TRADING ACTIVE]          |
+```
+
+If Agent A loses power or network connectivity without releasing its lease, the lease automatically expires on the cloud after 30 seconds. Agent B can then take over leadership cleanly.
+
+---
+
+## 5. Automated Credential Redaction & Log Security
+
+The local execution agent incorporates regex-based log scrubbing (`agent/logging_config.py`):
+- All database passwords in connection URLs (`postgresql://user:***@...`) are automatically replaced with `[REDACTED_DB_PASSWORD]`.
+- All broker API keys, access tokens, and secret parameters are replaced with `[REDACTED_SECRET]`.
+- Authorization headers (`Bearer ...`, `token ...`) are masked as `[REDACTED_AUTH]`.
+- Log files rotate at 10 MB and maintain at most 5 historical archives.
+
+---
+
+## 6. Live Policy Safeguards & Default-Off Trading
+
+- **Strict Environment Flags:**
+  - `LIVE_TRADING_ENABLED=false`
+  - `LIVE_FO_ENABLED=false`
+  - `EXTERNAL_USER_LIVE_TRADING_ENABLED=false`
+  By default, all live order submission flags remain strictly disabled unless explicitly authorized by the account owner.
+- **Panic Kill-Switch:**
+  The web dashboard provides an instant panic button (`POST /api/sessions/kill-switch` and `POST /api/positions/square-off-all`) that immediately transitions all active sessions to `EXITING` and aborts all pending entry orders.

@@ -23,6 +23,7 @@ export const groups = [
     title: 'MANAGEMENT & CONTROLS',
     items: [
       ['master-dashboard', 'Master Dashboard'],
+      ['devices', 'Execution Node'],
       ['settings', 'Website Settings'],
     ],
   },
@@ -61,6 +62,8 @@ export const titles: Record<string, string> = {
   'master-dashboard': 'Personalised Master Dashboard',
   dashboard: 'Personalised Master Dashboard',
   'executive-dashboard': 'Personalised Master Dashboard',
+  devices: 'Execution Node & Machines',
+  'execution-nodes': 'Execution Node & Machines',
   settings: 'Website Settings',
   'account-settings': 'Website Settings',
   'security-settings': 'Website Settings',
@@ -122,6 +125,12 @@ export const sections: NavSection[] = [
     group: 'admin',
   },
   {
+    label: 'Execution Node',
+    home: 'devices',
+    pages: ['devices', 'execution-nodes'],
+    group: 'admin',
+  },
+  {
     label: 'Settings',
     home: 'settings',
     pages: ['settings', 'account-settings', 'security-settings', 'notifications', 'audit-logs'],
@@ -142,6 +151,8 @@ export const shortTitles: Record<string, string> = {
   broker: 'Zerodha Kite',
   'master-dashboard': 'Master Dashboard',
   dashboard: 'Master Dashboard',
+  devices: 'Execution Node',
+  'execution-nodes': 'Execution Node',
   settings: 'Settings',
   'account-settings': 'Settings',
 };

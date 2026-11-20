@@ -1,0 +1,15 @@
+{
+  "api_origin": "https://webtrade-api.up.railway.app",
+  "database_url": "postgresql+psycopg://postgres:YOUR_PASSWORD@nozomi.proxy.rlwy.net:PORT/railway?sslmode=require",
+  "encryption_key": "YOUR_FERNET_ENCRYPTION_KEY",
+  "device_id": "auto-generated-device-uuid",
+  "device_name": "My-Trading-Laptop",
+  "agent_token": "YOUR_AGENT_TOKEN_GENERATED_UPON_PAIRING",
+  "agent_version": "1.0.0",
+  "poll_interval_seconds": 1.0,
+  "heartbeat_interval_seconds": 10.0,
+  "lease_renewal_seconds": 15.0,
+  "websocket_enabled": true,
+  "gtt_enabled": true,
+  "log_level": "INFO"
+}
