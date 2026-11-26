@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from pydantic import BaseModel, Field
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, text
 
 from .db import Record, Token, Heartbeat, User, get_db
 from .auth import current_user, audit, digest, issue_token, consume, now, expiry
@@ -211,6 +211,26 @@ def agent_heartbeat(
     }
 
 
+def _acquire_lease_lock(db) -> None:
+    """Serialize execution-lease transitions on PostgreSQL to prevent race conditions."""
+    if db.bind is not None and db.bind.dialect.name == 'postgresql':
+        db.execute(text('SELECT pg_advisory_xact_lock(72193625)'))
+
+
+def _expire_lease_if_holder(db, user_id: str, device_id: str) -> None:
+    """Immediately fence out a device's active lease when deactivated or revoked."""
+    latest_lease, is_active = _get_latest_lease_record(db)
+    if is_active and latest_lease.get('active_device_id') == device_id:
+        ts = now()
+        lease_data = {
+            'active_device_id': None,
+            'fencing_token': int(latest_lease.get('fencing_token', 0)) + 1,
+            'acquired_at': ts,
+            'expires_at': ts,
+        }
+        db.add(Record(user_id=user_id, kind='execution_lease', payload=json.dumps(lease_data)))
+
+
 @router.post('/lease/acquire')
 def acquire_lease(
     body: Dict[str, str],
@@ -220,26 +240,40 @@ def acquire_lease(
     """Agent requests exclusive execution ownership. Only allowed if registered and ACTIVE."""
     device_id = body.get('device_id', '')
     device, user_id = _verify_agent_token(device_id, x_agent_token, db)
+    _acquire_lease_lock(db)
 
-    if device.get('status') not in {'ACTIVE', 'ONLINE'}:
-        return {
-            'acquired': False,
-            'reason': f"Device status is '{device.get('status')}'. Must be ACTIVE to acquire execution lease.",
-            'active_device_id': None,
-        }
-
-    # Check existing lease
     latest_lease, is_active = _get_latest_lease_record(db)
     current_owner = latest_lease.get('active_device_id') if is_active else None
 
-    if current_owner and current_owner != device_id:
+    if device.get('status') not in {'ACTIVE', 'ONLINE'}:
+        msg = f"Device status is '{device.get('status')}'. Must be ACTIVE to acquire execution lease."
         return {
             'acquired': False,
-            'reason': f"Another execution agent ({current_owner}) currently holds active lease until {latest_lease.get('expires_at')}.",
+            'status': 'STANDBY',
+            'is_fenced_leader': False,
+            'fencing_token': int(latest_lease.get('fencing_token', 0)),
+            'lease_duration_seconds': 30,
+            'expires_at': latest_lease.get('expires_at'),
+            'reason': msg,
+            'message': msg,
             'active_device_id': current_owner,
         }
 
-    # Acquire or renew lease for 30 seconds
+    if current_owner and current_owner != device_id:
+        msg = f"Another execution agent ({current_owner}) currently holds active lease until {latest_lease.get('expires_at')}."
+        return {
+            'acquired': False,
+            'status': 'STANDBY',
+            'is_fenced_leader': False,
+            'fencing_token': int(latest_lease.get('fencing_token', 0)),
+            'lease_duration_seconds': 30,
+            'expires_at': latest_lease.get('expires_at'),
+            'reason': msg,
+            'message': msg,
+            'active_device_id': current_owner,
+        }
+
+    # Acquire or renew lease for 30 seconds with monotonically increasing fencing token
     clock = datetime.now(timezone.utc)
     new_token = int(latest_lease.get('fencing_token', 0)) + 1
     expires_at = (clock + timedelta(seconds=30)).isoformat()
@@ -256,9 +290,14 @@ def acquire_lease(
 
     return {
         'acquired': True,
+        'status': 'ACTIVE',
+        'is_fenced_leader': True,
         'fencing_token': new_token,
+        'lease_duration_seconds': 30,
+        'acquired_at': lease_data['acquired_at'],
         'expires_at': expires_at,
         'active_device_id': device_id,
+        'message': 'Execution lease acquired.',
     }
 
 
@@ -271,6 +310,7 @@ def release_lease(
     """Agent voluntarily releases execution lease upon graceful shutdown."""
     device_id = body.get('device_id', '')
     device, user_id = _verify_agent_token(device_id, x_agent_token, db)
+    _acquire_lease_lock(db)
 
     current_lease = _get_active_lease(db)
     if current_lease.get('active_device_id') == device_id:
@@ -342,12 +382,13 @@ def activate_device(device_id: str, user=Depends(current_user), db=Depends(get_d
     """Owner designates a specific device as the active execution machine."""
     if user.role != 'owner':
         raise HTTPException(403, 'Owner privileges required')
+    _acquire_lease_lock(db)
 
     devices = _get_registered_devices(db, user.id)
     if device_id not in devices:
         raise HTTPException(404, 'Device not found')
 
-    # Deactivate others, activate target
+    # Deactivate others, activate target, and immediately fence any prior lease holder
     for did, d in devices.items():
         rec = db.get(Record, d['record_id'])
         if not rec:
@@ -369,6 +410,7 @@ def deactivate_device(device_id: str, user=Depends(current_user), db=Depends(get
     """Owner puts a device into STANDBY mode."""
     if user.role != 'owner':
         raise HTTPException(403, 'Owner privileges required')
+    _acquire_lease_lock(db)
 
     devices = _get_registered_devices(db, user.id)
     if device_id not in devices:
@@ -379,6 +421,7 @@ def deactivate_device(device_id: str, user=Depends(current_user), db=Depends(get
     if rec:
         d['status'] = 'STANDBY'
         rec.payload = json.dumps(d)
+    _expire_lease_if_holder(db, user.id, device_id)
 
     audit(db, user.id, 'DEVICE_DEACTIVATED', {'device_id': device_id})
     db.commit()
@@ -392,6 +435,7 @@ def revoke_device(device_id: str, user=Depends(current_user), db=Depends(get_db)
     """Owner permanently revokes a device (preventing it from ever connecting again)."""
     if user.role != 'owner':
         raise HTTPException(403, 'Owner privileges required')
+    _acquire_lease_lock(db)
 
     devices = _get_registered_devices(db, user.id)
     if device_id not in devices:
@@ -403,6 +447,7 @@ def revoke_device(device_id: str, user=Depends(current_user), db=Depends(get_db)
         d['status'] = 'REVOKED'
         d['revoked_at'] = now()
         rec.payload = json.dumps(d)
+    _expire_lease_if_holder(db, user.id, device_id)
 
     audit(db, user.id, 'DEVICE_REVOKED', {'device_id': device_id})
     db.commit()

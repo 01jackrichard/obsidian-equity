@@ -8,7 +8,8 @@ $AgentDir = Split-Path -Parent $ScriptDir
 Set-Location $AgentDir
 
 $PidFile = Join-Path $AgentDir "agent.pid"
-$LogFile = Join-Path $AgentDir "logs\agent_service.log"
+$StdoutLog = Join-Path $AgentDir "logs\agent_stdout.log"
+$StderrLog = Join-Path $AgentDir "logs\agent_stderr.log"
 
 # Check if already running
 if (Test-Path $PidFile) {
@@ -42,20 +43,21 @@ Write-Host "Starting Matrix Market Local Execution Agent in background..." -Fore
 $ApiDir = Join-Path (Split-Path -Parent $AgentDir) "api"
 $env:PYTHONPATH = "$AgentDir;$ApiDir"
 
-# Start background process
-$Process = Start-Process -FilePath $VenvPython -ArgumentList "-m", "agent.main", "--run" -WorkingDirectory $AgentDir -RedirectStandardOutput $LogFile -RedirectStandardError $LogFile -PassThru -WindowStyle Hidden
+# Start background process with separate stdout and stderr logs
+$Process = Start-Process -FilePath $VenvPython -ArgumentList "-m", "agent.main", "--run" -WorkingDirectory $AgentDir -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -PassThru -WindowStyle Hidden
 
 $Process.Id | Out-File -FilePath $PidFile -Encoding ascii
 
 Start-Sleep -Seconds 2
 
 if ($Process.HasExited) {
-    Write-Host "[ERROR] Agent process failed to start. Review logs at $LogFile" -ForegroundColor Red
-    Get-Content $LogFile -Tail 20
+    Write-Host "[ERROR] Agent process failed to start. Review logs at $StderrLog" -ForegroundColor Red
+    if (Test-Path $StderrLog) { Get-Content $StderrLog -Tail 20 }
     Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
     exit 1
 }
 
 Write-Host "Agent successfully started with PID $($Process.Id)" -ForegroundColor Green
-Write-Host "Service logs: $LogFile" -ForegroundColor White
-Write-Host "Run .\scripts\status.ps1 to check live status or .\scripts\stop.ps1 to stop." -ForegroundColor White
+Write-Host "Stdout log: $StdoutLog" -ForegroundColor White
+Write-Host "Stderr log: $StderrLog" -ForegroundColor White
+Write-Host "Run .\scripts\status.ps1 to check live status, .\scripts\logs.ps1 for logs, or .\scripts\stop.ps1 to stop." -ForegroundColor White

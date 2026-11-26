@@ -343,6 +343,82 @@ def _find_broker_order_by_tag(adapter, tag: str) -> dict | None:
     return None
 
 
+def _verify_execution_ownership(db, *, for_live_broker: bool = False) -> tuple[bool, str]:
+    """Verify distributed execution-lease ownership for both local agents and the cloud worker.
+
+    - When AGENT_DEVICE_ID is set (local agent): requires an unexpired execution_lease
+      matching AGENT_DEVICE_ID (and AGENT_FENCING_TOKEN if set).
+    - When AGENT_DEVICE_ID is unset (cloud Railway worker): yields whenever an active
+      execution_lease is held by a local agent, and for live broker orders also yields
+      whenever any non-revoked execution_device is registered.
+    """
+    if db is None:
+        return True, 'no-db'
+
+    latest_lease_rec = db.scalar(
+        select(Record)
+        .where(Record.kind == 'execution_lease')
+        .order_by(Record.created.desc())
+        .limit(1)
+    )
+    lease_holder = None
+    lease_exp = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    lease_fencing = 0
+    if latest_lease_rec:
+        try:
+            ldata = json.loads(latest_lease_rec.payload)
+            lease_holder = ldata.get('active_device_id')
+            lease_exp = datetime.fromisoformat(ldata.get('expires_at', '1970-01-01T00:00:00+00:00'))
+            lease_fencing = int(ldata.get('fencing_token', 0) or 0)
+        except Exception as le:
+            log.warning(f"Error parsing execution lease: {le}")
+            return False, f"Invalid execution lease payload: {le}"
+
+    now_utc = datetime.now(timezone.utc)
+    lease_active = bool(lease_holder and lease_exp > now_utc)
+    agent_device_id = os.getenv('AGENT_DEVICE_ID')
+
+    if agent_device_id:
+        if not lease_active or lease_holder != agent_device_id:
+            return False, (
+                f"Device {agent_device_id} lost execution ownership immediately before order submission "
+                f"(Active lease holder: {lease_holder}, Expires: {lease_exp})."
+            )
+        expected_fencing = os.getenv('AGENT_FENCING_TOKEN')
+        if expected_fencing and lease_fencing < int(expected_fencing):
+            return False, (
+                f"Stale fencing token {expected_fencing} < current {lease_fencing} for device {agent_device_id}."
+            )
+        if for_live_broker:
+            whitelisted_ip = os.getenv('AGENT_WHITELISTED_IP')
+            current_ip = os.getenv('AGENT_PUBLIC_IP')
+            if whitelisted_ip and current_ip != whitelisted_ip:
+                return False, (
+                    f"Outbound public IPv4 mismatch (detected={current_ip or 'Unknown'}, "
+                    f"whitelisted={whitelisted_ip}). Blocking live broker order."
+                )
+        return True, 'local-leader'
+
+    # Cloud worker (AGENT_DEVICE_ID unset)
+    if lease_active:
+        return False, f"Cloud worker yielding to active local execution lease holder ({lease_holder})."
+
+    if for_live_broker:
+        # Never submit live broker orders from cloud worker if any local execution device is registered
+        dev_records = list(db.scalars(select(Record).where(Record.kind == 'execution_device')))
+        for r in dev_records:
+            try:
+                d = json.loads(r.payload)
+                if d.get('status') != 'REVOKED':
+                    return False, (
+                        "Cloud worker cannot submit live broker orders while a local execution device is registered."
+                    )
+            except Exception:
+                continue
+
+    return True, 'cloud-worker'
+
+
 def _execute_kite_market_order(
     adapter,
     cfg: StrategyInput,
@@ -379,28 +455,9 @@ def _execute_kite_market_order(
 
     if not order_id:
         # Check single-device execution lease ownership IMMEDIATELY before submission
-        agent_device_id = os.getenv('AGENT_DEVICE_ID')
-        if agent_device_id and db is not None:
-            latest_lease_rec = db.scalar(
-                select(Record)
-                .where(Record.kind == 'execution_lease')
-                .order_by(Record.created.desc())
-                .limit(1)
-            )
-            if latest_lease_rec:
-                try:
-                    ldata = json.loads(latest_lease_rec.payload)
-                    holder = ldata.get('active_device_id')
-                    exp = datetime.fromisoformat(ldata.get('expires_at', '1970-01-01T00:00:00+00:00'))
-                    if holder != agent_device_id or exp <= datetime.now(timezone.utc):
-                        raise PermissionError(
-                            f"Device {agent_device_id} lost execution ownership immediately before order submission "
-                            f"(Active lease holder: {holder}, Expires: {exp}). Aborting order placement."
-                        )
-                except PermissionError:
-                    raise
-                except Exception as le:
-                    log.warning(f"Error checking pre-submission lease: {le}")
+        ok_owner, owner_reason = _verify_execution_ownership(db, for_live_broker=True)
+        if not ok_owner:
+            raise PermissionError(owner_reason)
 
         order_params = {
             'live_confirmed': True,
@@ -1262,25 +1319,11 @@ def run_once(recover=False):
             if not db.scalar(text('SELECT pg_try_advisory_xact_lock(72193624)')):
                 return False
 
-        # Enforce distributed lease fencing if running as a specific agent device
-        agent_device_id = os.getenv('AGENT_DEVICE_ID')
-        if agent_device_id:
-            latest_lease_rec = db.scalar(
-                select(Record)
-                .where(Record.kind == 'execution_lease')
-                .order_by(Record.created.desc())
-                .limit(1)
-            )
-            if latest_lease_rec:
-                try:
-                    ldata = json.loads(latest_lease_rec.payload)
-                    lease_holder = ldata.get('active_device_id')
-                    lease_exp = datetime.fromisoformat(ldata.get('expires_at', '1970-01-01T00:00:00+00:00'))
-                    if lease_holder != agent_device_id or lease_exp <= datetime.now(timezone.utc):
-                        log.warning(f"Device {agent_device_id} is not the active fenced leader (Current: {lease_holder}). Halting execution.")
-                        return False
-                except Exception as le:
-                    log.warning(f"Error checking execution lease: {le}")
+        # Enforce distributed lease fencing across both local agents and cloud worker
+        ok_owner, owner_reason = _verify_execution_ownership(db, for_live_broker=False)
+        if not ok_owner:
+            log.warning(f"Execution fenced out: {owner_reason}")
+            return False
         clock = datetime.now(timezone.utc)
         now_ist = get_ist_now(clock)
         today_ist = now_ist.strftime('%Y-%m-%d')
