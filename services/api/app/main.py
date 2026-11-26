@@ -65,7 +65,14 @@ def health(db=Depends(get_db)):
     db.execute(text('SELECT 1'))
     beat=db.get(Heartbeat,'paper-worker')
     healthy=bool(beat and (datetime.now(timezone.utc)-datetime.fromisoformat(beat.updated)).total_seconds()<15)
-    return {'database':'ok','worker':'healthy' if healthy else 'unavailable','mode':'hybrid','live_enabled':True}
+    return {
+        'database': 'ok',
+        'worker': 'healthy' if healthy else 'unavailable',
+        'mode': 'hybrid',
+        'live_enabled': bool(settings.live_trading_enabled),
+        'live_fo_enabled': bool(settings.live_fo_enabled),
+        'external_user_live_trading_enabled': bool(settings.external_user_live_trading_enabled),
+    }
 @app.post('/api/auth/register',status_code=201)
 def register(body: Registration,db=Depends(get_db)):
     invitation=consume(db,body.token,'invite')

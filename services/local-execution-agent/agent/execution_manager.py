@@ -28,6 +28,7 @@ class ExecutionManager:
         
         self.is_running = False
         self.has_lease = False
+        self.fencing_token = 0
         self.lease_expires_at = 0.0
         self.last_lease_attempt = 0.0
         
@@ -36,6 +37,8 @@ class ExecutionManager:
         self.failed_ticks = 0
         self.active_sessions_count = 0
         self.start_time = 0.0
+        self.last_ip_check_at = 0.0
+        self.current_public_ip: Optional[str] = None
         
         # Optional WebSocket feed & GTT manager
         self.ws_feed: Optional[KiteWebSocketFeed] = None
@@ -90,21 +93,28 @@ class ExecutionManager:
 
         self.last_lease_attempt = now
         try:
+            import os
             res = self.client.acquire_execution_lease()
-            if res.get('status') == 'ACTIVE' and res.get('is_fenced_leader'):
+            is_leader = bool(res.get('acquired') and res.get('is_fenced_leader', True))
+            if is_leader:
                 self.has_lease = True
+                self.fencing_token = int(res.get('fencing_token', 0) or 0)
+                os.environ['AGENT_FENCING_TOKEN'] = str(self.fencing_token)
                 self.lease_expires_at = now + float(res.get('lease_duration_seconds', 30.0))
                 return True
             else:
                 if self.has_lease:
-                    log.warning(f"Execution lease lost: {res.get('message')}")
+                    log.warning(f"Execution lease lost: {res.get('message') or res.get('reason')}")
                 self.has_lease = False
+                os.environ.pop('AGENT_FENCING_TOKEN', None)
                 return False
         except Exception as e:
             if self.has_lease:
                 log.warning(f"Could not renew execution lease: {e}")
             if now >= self.lease_expires_at:
                 self.has_lease = False
+                import os
+                os.environ.pop('AGENT_FENCING_TOKEN', None)
             return self.has_lease
 
     def start(self) -> None:
@@ -164,6 +174,21 @@ class ExecutionManager:
         if not self._ensure_lease():
             log.debug("No active execution lease; standing by...")
             return
+
+        # Periodic fail-closed public IPv4 verification against Kite whitelist
+        now = time.time()
+        if self.config.whitelisted_public_ip and (now - self.last_ip_check_at >= 60.0):
+            import os
+            from .device import get_public_ip
+            self.last_ip_check_at = now
+            self.current_public_ip = get_public_ip()
+            os.environ['AGENT_WHITELISTED_IP'] = self.config.whitelisted_public_ip
+            os.environ['AGENT_PUBLIC_IP'] = self.current_public_ip or ''
+            if self.current_public_ip != self.config.whitelisted_public_ip:
+                log.error(
+                    f"Public IPv4 mismatch (detected={self.current_public_ip}, "
+                    f"whitelisted={self.config.whitelisted_public_ip}). Live broker orders blocked."
+                )
 
         # Execute trading cycle
         try:

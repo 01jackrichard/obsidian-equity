@@ -101,16 +101,32 @@ class HealthChecker:
             })
             results['overall_healthy'] = False
 
-        # 4. Public IPv4 Resolution
+        # 4. Public IPv4 Resolution & Whitelist Check
         public_ip = get_public_ip()
         results['public_ip'] = public_ip
-        ip_ok = bool(public_ip and ':' not in public_ip)  # Verify IPv4
-        results['checks'].append({
-            'name': 'Dedicated Public IPv4',
-            'status': 'PASS' if ip_ok else 'WARN',
-            'details': f"Detected Public IP: {public_ip}" if public_ip else "Unable to resolve public IP",
-            'remediation': "Verify internet connection and ensure static IPv4 is registered on Zerodha developer portal" if not ip_ok else None,
-        })
+        expected_ip = self.config.whitelisted_public_ip
+        ip_is_v4 = bool(public_ip and ':' not in public_ip)
+        if expected_ip:
+            ip_match = bool(ip_is_v4 and public_ip == expected_ip)
+            results['checks'].append({
+                'name': 'Dedicated Public IPv4 & Whitelist',
+                'status': 'PASS' if ip_match else 'FAIL',
+                'details': (
+                    f"Detected Public IP {public_ip} matches Kite whitelist {expected_ip}"
+                    if ip_match
+                    else f"IP mismatch: detected {public_ip or 'Unknown'}, expected Kite whitelist {expected_ip}. Live broker orders will be blocked."
+                ),
+                'remediation': None if ip_match else "Connect via the whitelisted Airtel static IPv4 connection; do not alter Kite whitelist automatically.",
+            })
+            if not ip_match:
+                results['overall_healthy'] = False
+        else:
+            results['checks'].append({
+                'name': 'Dedicated Public IPv4',
+                'status': 'PASS' if ip_is_v4 else 'WARN',
+                'details': f"Detected Public IP: {public_ip}" if public_ip else "Unable to resolve public IP",
+                'remediation': "Verify internet connection and configure whitelisted_public_ip" if not ip_is_v4 else None,
+            })
 
         # 5. Cloud Platform API Connectivity
         api_ok, api_msg = self.client.test_cloud_api()
@@ -152,10 +168,16 @@ class HealthChecker:
                         lock_val = conn.execute(text("SELECT pg_try_advisory_xact_lock(72193624)")).scalar()
                         advisory_lock_ok = bool(lock_val)
                     
+                    is_pg = (dialect == 'postgresql')
                     results['checks'].append({
                         'name': 'Database Connectivity',
-                        'status': 'PASS',
-                        'details': f"Connected to {dialect} database successfully (Advisory Lock: {advisory_lock_ok})",
+                        'status': 'PASS' if is_pg else 'WARN',
+                        'details': (
+                            f"Connected to {dialect} database successfully (Advisory Lock: {advisory_lock_ok})"
+                            if is_pg
+                            else f"Connected to local {dialect} fallback (Advisory Lock: {advisory_lock_ok}); production requires Railway PostgreSQL (sslmode=require)"
+                        ),
+                        'remediation': None if is_pg else "Set production PostgreSQL DATABASE_URL via --set-db or configure.ps1",
                     })
             except Exception as e:
                 results['checks'].append({
@@ -185,6 +207,33 @@ class HealthChecker:
                 'name': 'Zerodha Kite API Configuration',
                 'status': 'INFO',
                 'details': "Kite API Key not configured locally (will be retrieved from Cloud DB if user connected)",
+            })
+
+        # 9. Windows Task Scheduler Check
+        try:
+            import subprocess
+            proc = subprocess.run(
+                ['schtasks.exe', '/Query', '/TN', 'MatrixMarketExecutionAgent'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            task_ok = (proc.returncode == 0)
+            results['checks'].append({
+                'name': 'Windows Task Scheduler',
+                'status': 'PASS' if task_ok else 'WARN',
+                'details': (
+                    "Scheduled task 'MatrixMarketExecutionAgent' is registered"
+                    if task_ok
+                    else "Scheduled task 'MatrixMarketExecutionAgent' is not registered"
+                ),
+                'remediation': None if task_ok else "Run .\\scripts\\schedule-task.ps1",
+            })
+        except Exception as e:
+            results['checks'].append({
+                'name': 'Windows Task Scheduler',
+                'status': 'WARN',
+                'details': f"Could not query Task Scheduler: {e}",
             })
 
         return results

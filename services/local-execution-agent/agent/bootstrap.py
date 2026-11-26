@@ -34,6 +34,7 @@ class AgentConfig:
     heartbeat_interval_seconds: float = 10.0
     use_websocket: bool = True
     use_gtt_safety: bool = True
+    whitelisted_public_ip: Optional[str] = None
     
     metadata: Dict[str, Any] = field(default_factory=dict)
     
@@ -139,6 +140,10 @@ def load_agent_config(root_dir: Optional[Path] = None) -> AgentConfig:
     heartbeat_interval = float(raw_config.get('heartbeat_interval_seconds', 10.0))
     use_websocket = bool(raw_config.get('use_websocket', True))
     use_gtt_safety = bool(raw_config.get('use_gtt_safety', True))
+    whitelisted_public_ip = (
+        os.getenv('WHITELISTED_PUBLIC_IP')
+        or raw_config.get('whitelisted_public_ip')
+    )
     
     config = AgentConfig(
         base_dir=base_dir,
@@ -156,6 +161,7 @@ def load_agent_config(root_dir: Optional[Path] = None) -> AgentConfig:
         heartbeat_interval_seconds=heartbeat_interval,
         use_websocket=use_websocket,
         use_gtt_safety=use_gtt_safety,
+        whitelisted_public_ip=whitelisted_public_ip,
         metadata=sys_meta,
     )
     
@@ -173,6 +179,8 @@ def save_agent_config(config: AgentConfig) -> None:
         'use_websocket': config.use_websocket,
         'use_gtt_safety': config.use_gtt_safety,
     }
+    if config.whitelisted_public_ip:
+        public_dict['whitelisted_public_ip'] = config.whitelisted_public_ip
     
     config_path = config.config_dir / 'config.json'
     with open(config_path, 'w', encoding='utf-8') as f:
