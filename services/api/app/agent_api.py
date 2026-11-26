@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from pydantic import BaseModel, Field
 from sqlalchemy import select, delete, text
 
-from .db import Record, Token, Heartbeat, User, get_db
+from .db import Record, Token, Heartbeat, User, TradingSession, get_db
 from .auth import current_user, audit, digest, issue_token, consume, now, expiry
 from .schemas import Strict
 
@@ -145,8 +145,9 @@ def register_device(body: DeviceRegisterInput, request: Request, db=Depends(get_
         'public_ip': detected_ip,
         'token_hash': digest(agent_token),
         'status': 'ACTIVE' if is_first_device else 'STANDBY',
+        'reported_status': 'STOPPED',
         'registered_at': now(),
-        'last_heartbeat': now(),
+        'last_heartbeat': None,
     }
 
     # Remove any prior record with same device_id
@@ -193,6 +194,10 @@ def agent_heartbeat(
             device['broker_connected'] = body.broker_connected
             device['active_sessions_count'] = body.active_sessions_count
             device['metrics'] = body.metrics
+            device['reported_status'] = body.status
+            if body.status == 'STOPPED':
+                device['stop_requested'] = False
+                device['stopped_at'] = now()
             rec.payload = json.dumps(device)
 
     # Update universal heartbeat table (Heartbeat.id is VARCHAR(40))
@@ -206,6 +211,7 @@ def agent_heartbeat(
         'acknowledged': True,
         'device_status': device.get('status', 'STANDBY'),
         'is_active_owner': is_active_owner,
+        'stop_requested': bool(device.get('stop_requested')),
         'lease_expires_at': lease.get('expires_at'),
         'server_time': now(),
     }
@@ -348,12 +354,23 @@ def list_devices(user=Depends(current_user), db=Depends(get_db)):
                 pass
 
         is_lease_holder = (lease.get('active_device_id') == dev_id)
+        reported = str(d.get('reported_status') or '').upper()
+        metrics = d.get('metrics') or {}
 
-        effective_status = 'REVOKED' if d.get('status') == 'REVOKED' else (
-            'ACTIVE' if is_lease_holder else (
-                'ONLINE' if is_online else 'OFFLINE'
-            )
-        )
+        if d.get('status') == 'REVOKED':
+            effective_status = 'REVOKED'
+        elif not is_online or reported == 'STOPPED':
+            effective_status = 'STOPPED'
+        elif reported == 'ERROR' or metrics.get('critical_error') or metrics.get('ip_mismatch'):
+            effective_status = 'ERROR'
+        elif d.get('stop_requested') or reported == 'STOPPING':
+            effective_status = 'STOPPING'
+        elif is_lease_holder and reported in {'ACTIVE', 'ONLINE', ''}:
+            effective_status = 'ACTIVE'
+        elif reported == 'STARTING':
+            effective_status = 'STARTING'
+        else:
+            effective_status = 'CONNECTED'
 
         result.append({
             'device_id': dev_id,
@@ -364,16 +381,206 @@ def list_devices(user=Depends(current_user), db=Depends(get_db)):
             'status': effective_status,
             'configured_role': d.get('status', 'STANDBY'),
             'is_lease_holder': is_lease_holder,
+            'stop_requested': bool(d.get('stop_requested')),
             'broker_connected': d.get('broker_connected', False),
             'active_sessions_count': d.get('active_sessions_count', 0),
             'last_heartbeat': last_hb_str,
             'registered_at': d.get('registered_at'),
-            'metrics': d.get('metrics', {}),
+            'metrics': metrics,
         })
+
+    # Active authorized strategies and last user authorization time
+    terminal_states = {'COMPLETED', 'STOPPED', 'FAILED', 'MANUAL_INTERVENTION_REQUIRED'}
+    all_sessions = list(
+        db.scalars(
+            select(TradingSession)
+            .where(TradingSession.user_id == user.id)
+            .order_by(TradingSession.created.desc())
+            .limit(50)
+        )
+    )
+    active_authorized = []
+    last_authorized_at = None
+    for s in all_sessions:
+        try:
+            s_data = json.loads(s.data or '{}')
+            s_cfg = json.loads(s.snapshot or '{}')
+        except Exception:
+            s_data, s_cfg = {}, {}
+        auth_ts = s_data.get('authorized_at') or s.created
+        if not last_authorized_at and (s_data.get('explicitly_authorized') or s.state != 'DRAFT'):
+            last_authorized_at = auth_ts
+        if s.state not in terminal_states and s_data.get('explicitly_authorized') is not False:
+            active_authorized.append({
+                'id': s.id,
+                'state': s.state,
+                'symbol': s_cfg.get('symbol', '—'),
+                'mode': s_cfg.get('mode', 'paper'),
+                'quantity': s_data.get('quantity', 0),
+                'authorized_at': auth_ts,
+            })
 
     return {
         'devices': result,
         'active_lease': lease,
+        'active_authorized_strategies': active_authorized,
+        'last_authorized_at': last_authorized_at,
+    }
+
+
+def _evaluate_stop_exposure(db, user_id: str) -> dict:
+    """Check active strategies, open broker orders, and open broker positions before stopping."""
+    terminal_states = {'COMPLETED', 'STOPPED', 'FAILED', 'MANUAL_INTERVENTION_REQUIRED'}
+    active_sessions = list(
+        db.scalars(
+            select(TradingSession).where(
+                TradingSession.user_id == user_id,
+                TradingSession.state.not_in(terminal_states),
+            )
+        )
+    )
+    active_strategies = []
+    for s in active_sessions:
+        try:
+            scfg = json.loads(s.snapshot or '{}')
+            sdat = json.loads(s.data or '{}')
+        except Exception:
+            scfg, sdat = {}, {}
+        active_strategies.append({
+            'id': s.id,
+            'state': s.state,
+            'symbol': scfg.get('symbol', '—'),
+            'mode': scfg.get('mode', 'paper'),
+            'quantity': int(sdat.get('quantity', 0) or 0),
+        })
+
+    open_orders = []
+    open_positions = []
+    broker_checked = False
+    broker_error = None
+    try:
+        from .market_feed import get_active_kite_adapter
+        adapter, conn = get_active_kite_adapter(db, user_id)
+        if adapter and conn:
+            broker_checked = True
+            for o in (adapter.orders() or []):
+                st = str(o.get('status', '')).upper()
+                if st in {'OPEN', 'TRIGGER PENDING', 'PUT ORDER REQ RECEIVED', 'VALIDATION PENDING', 'OPEN PENDING', 'MODIFY PENDING'}:
+                    open_orders.append({
+                        'order_id': o.get('order_id'),
+                        'tradingsymbol': o.get('tradingsymbol'),
+                        'status': st,
+                        'quantity': o.get('quantity'),
+                    })
+            pos_res = adapter.positions() or {}
+            net_positions = pos_res.get('net', []) if isinstance(pos_res, dict) else []
+            for p in net_positions:
+                qty = int(p.get('quantity', 0) or 0)
+                if qty != 0:
+                    open_positions.append({
+                        'tradingsymbol': p.get('tradingsymbol'),
+                        'exchange': p.get('exchange'),
+                        'quantity': qty,
+                        'pnl': p.get('pnl', 0),
+                    })
+    except Exception as exc:
+        broker_error = str(exc)
+
+    safe_to_stop = (
+        len(active_strategies) == 0
+        and len(open_orders) == 0
+        and len(open_positions) == 0
+    )
+    warnings = []
+    if active_strategies:
+        warnings.append(f"{len(active_strategies)} active strategy session(s) still running")
+    if open_orders:
+        warnings.append(f"{len(open_orders)} open Zerodha order(s) pending")
+    if open_positions:
+        warnings.append(f"{len(open_positions)} open live Zerodha position(s) remain unclosed")
+    if broker_error:
+        warnings.append(f"Broker check unavailable: {broker_error}")
+
+    return {
+        'safe_to_stop': safe_to_stop,
+        'active_strategies': active_strategies,
+        'open_orders': open_orders,
+        'open_positions': open_positions,
+        'broker_checked': broker_checked,
+        'broker_error': broker_error,
+        'warning': '; '.join(warnings) if warnings else None,
+    }
+
+
+@router.get('/devices/{device_id}/stop-check')
+def stop_check(device_id: str, user=Depends(current_user), db=Depends(get_db)):
+    """Pre-stop safety check: reports active strategies, open orders, and broker positions."""
+    if user.role != 'owner':
+        raise HTTPException(403, 'Owner privileges required')
+    devices = _get_registered_devices(db, user.id)
+    if device_id not in devices:
+        raise HTTPException(404, 'Device not found')
+    return _evaluate_stop_exposure(db, user.id)
+
+
+class StopAgentInput(Strict):
+    confirm_with_exposure: bool = False
+
+
+@router.post('/devices/{device_id}/stop')
+def request_stop_device(device_id: str, body: StopAgentInput, user=Depends(current_user), db=Depends(get_db)):
+    """Safely requests the Local Execution Agent to stop; refuses without explicit confirmation if exposure exists."""
+    if user.role != 'owner':
+        raise HTTPException(403, 'Owner privileges required')
+    _acquire_lease_lock(db)
+    devices = _get_registered_devices(db, user.id)
+    if device_id not in devices:
+        raise HTTPException(404, 'Device not found')
+
+    exposure = _evaluate_stop_exposure(db, user.id)
+    if not exposure['safe_to_stop'] and not body.confirm_with_exposure:
+        raise HTTPException(
+            409,
+            detail={
+                'message': f"Unresolved exposure detected: {exposure['warning']}. Explicit confirmation required.",
+                **exposure,
+            },
+        )
+
+    d = devices[device_id]
+    rec = db.get(Record, d['record_id'])
+    if rec:
+        d['stop_requested'] = True
+        rec.payload = json.dumps(d)
+    _expire_lease_if_holder(db, user.id, device_id)
+    audit(db, user.id, 'DEVICE_STOP_REQUESTED', {'device_id': device_id, 'confirmed_with_exposure': body.confirm_with_exposure})
+    db.commit()
+    return {'requested': True, 'safe_to_stop': exposure['safe_to_stop'], 'message': 'Stop signal sent to Local Execution Agent.'}
+
+
+@router.post('/devices/{device_id}/start-prepare')
+def prepare_start_device(device_id: str, user=Depends(current_user), db=Depends(get_db)):
+    """Clears stop_requested and readies a registered device for manual local startup (does not authorize any strategy)."""
+    if user.role != 'owner':
+        raise HTTPException(403, 'Owner privileges required')
+    devices = _get_registered_devices(db, user.id)
+    if device_id not in devices:
+        raise HTTPException(404, 'Device not found')
+    d = devices[device_id]
+    if d.get('status') == 'REVOKED':
+        raise HTTPException(403, 'Revoked device cannot be started')
+    rec = db.get(Record, d['record_id'])
+    if rec:
+        d['stop_requested'] = False
+        d['status'] = 'ACTIVE'
+        rec.payload = json.dumps(d)
+    audit(db, user.id, 'DEVICE_START_PREPARED', {'device_id': device_id})
+    db.commit()
+    return {
+        'prepared': True,
+        'device_id': device_id,
+        'command': 'Start-ScheduledTask -TaskName "MatrixMarketExecutionAgent"',
+        'script_command': 'powershell -ExecutionPolicy Bypass -File "C:\\Work\\Webtrade\\services\\local-execution-agent\\scripts\\start.ps1"',
     }
 
 

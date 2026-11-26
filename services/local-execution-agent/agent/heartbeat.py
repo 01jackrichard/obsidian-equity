@@ -19,11 +19,13 @@ class HeartbeatWorker:
         interval_seconds: float = 10.0,
         get_metrics_callback: Optional[Callable[[], Dict[str, Any]]] = None,
         on_standby_callback: Optional[Callable[[], None]] = None,
+        on_stop_requested_callback: Optional[Callable[[], None]] = None,
     ):
         self.client = client
         self.interval = max(3.0, interval_seconds)
         self.get_metrics_callback = get_metrics_callback
         self.on_standby_callback = on_standby_callback
+        self.on_stop_requested_callback = on_stop_requested_callback
         
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -93,6 +95,10 @@ class HeartbeatWorker:
                 self.last_heartbeat_time = time.time()
                 self.last_heartbeat_success = True
                 self.last_heartbeat_error = None
+
+                if res.get('stop_requested') and self.on_stop_requested_callback:
+                    log.info("Cloud platform requested safe agent stop.")
+                    self.on_stop_requested_callback()
                 
                 device_info = res.get('device', {})
                 self.is_active_device = bool(device_info.get('is_active', True))

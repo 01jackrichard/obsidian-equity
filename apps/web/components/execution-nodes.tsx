@@ -43,9 +43,21 @@ interface ActiveLease {
   expires_at?: string;
 }
 
+interface ActiveAuthorizedStrategy {
+  id: string;
+  state: string;
+  symbol: string;
+  mode: string;
+  quantity: number;
+  authorized_at: string;
+}
+
 export default function ExecutionNodesPage() {
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [activeLease, setActiveLease] = useState<ActiveLease | null>(null);
+  const [activeStrategies, setActiveStrategies] = useState<ActiveAuthorizedStrategy[]>([]);
+  const [lastAuthorizedAt, setLastAuthorizedAt] = useState<string | null>(null);
+  const [startCommand, setStartCommand] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -57,9 +69,16 @@ export default function ExecutionNodesPage() {
 
   const loadDevices = useCallback(async () => {
     try {
-      const data = await api<{ devices: DeviceItem[]; active_lease: ActiveLease }>('/agent/devices');
+      const data = await api<{
+        devices: DeviceItem[];
+        active_lease: ActiveLease;
+        active_authorized_strategies?: ActiveAuthorizedStrategy[];
+        last_authorized_at?: string | null;
+      }>('/agent/devices');
       setDevices(data.devices || []);
       setActiveLease(data.active_lease || null);
+      setActiveStrategies(data.active_authorized_strategies || []);
+      setLastAuthorizedAt(data.last_authorized_at || null);
       setError('');
     } catch (err: any) {
       setError(err?.message || 'Failed to fetch registered execution devices.');
@@ -111,6 +130,56 @@ export default function ExecutionNodesPage() {
       await loadDevices();
     } catch (err: any) {
       setError(err?.message || 'Deactivation failed.');
+    }
+  }
+
+  async function handleStartAgent(deviceId: string) {
+    setError('');
+    try {
+      const res = await api<{ prepared: boolean; command: string; script_command: string }>(
+        `/agent/devices/${deviceId}/start-prepare`,
+        { method: 'POST' }
+      );
+      setStartCommand(res.script_command || res.command);
+      setSuccess('Execution node prepared. Run the manual start command on your laptop (no strategy is auto-authorized).');
+      await loadDevices();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to prepare agent start.');
+    }
+  }
+
+  async function handleSafeStopAgent(deviceId: string) {
+    setError('');
+    try {
+      const check = await api<{
+        safe_to_stop: boolean;
+        warning?: string | null;
+        active_strategies: any[];
+        open_orders: any[];
+        open_positions: any[];
+      }>(`/agent/devices/${deviceId}/stop-check`);
+
+      let confirmedWithExposure = false;
+      if (!check.safe_to_stop) {
+        const ok = confirm(
+          `WARNING — UNRESOLVED EXPOSURE DETECTED:\n\n${check.warning}\n\n` +
+          `Active strategies: ${check.active_strategies.length}, ` +
+          `Open orders: ${check.open_orders.length}, ` +
+          `Open positions: ${check.open_positions.length}.\n\n` +
+          `Stopping the agent will NOT close open broker positions. Are you sure you want to stop the Execution Agent?`
+        );
+        if (!ok) return;
+        confirmedWithExposure = true;
+      }
+
+      const res = await api<{ message: string }>(`/agent/devices/${deviceId}/stop`, {
+        method: 'POST',
+        body: JSON.stringify({ confirm_with_exposure: confirmedWithExposure }),
+      });
+      setSuccess(res.message);
+      await loadDevices();
+    } catch (err: any) {
+      setError(err?.message || 'Safe stop failed.');
     }
   }
 
@@ -188,6 +257,44 @@ export default function ExecutionNodesPage() {
 
       {error && <div className="error" role="alert">{error}</div>}
       {success && <div className="notice" role="status">{success}</div>}
+
+      {/* User-Controlled Execution Summary */}
+      <section className="mm-card" style={{ padding: '1rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem' }}>
+          <div>
+            <small style={{ color: 'var(--text-muted)' }}>AGENT STATUS</small>
+            <div style={{ fontWeight: 600, marginTop: '4px' }}>
+              {devices[0]?.status || 'STOPPED'}
+            </div>
+          </div>
+          <div>
+            <small style={{ color: 'var(--text-muted)' }}>ACTIVE AUTHORIZED STRATEGIES</small>
+            <div style={{ fontWeight: 600, marginTop: '4px' }}>
+              {activeStrategies.length}
+            </div>
+          </div>
+          <div>
+            <small style={{ color: 'var(--text-muted)' }}>LAST USER AUTHORIZATION</small>
+            <div style={{ fontWeight: 600, marginTop: '4px', fontSize: '0.85rem' }}>
+              {lastAuthorizedAt ? new Date(lastAuthorizedAt).toLocaleString('en-IN') : 'None yet'}
+            </div>
+          </div>
+          <div>
+            <small style={{ color: 'var(--text-muted)' }}>EXECUTION LEASE OWNER</small>
+            <div style={{ fontWeight: 600, marginTop: '4px', fontSize: '0.85rem', fontFamily: 'monospace' }}>
+              {activeLease?.active_device_id ? `${activeLease.active_device_id.slice(0, 12)}... (#${activeLease.fencing_token})` : 'None (Stopped)'}
+            </div>
+          </div>
+        </div>
+        {startCommand && (
+          <div style={{ marginTop: '0.9rem', padding: '0.75rem', borderRadius: '6px', background: 'rgba(0,0,0,0.35)', border: '1px solid var(--border)' }}>
+            <small style={{ color: 'var(--text-muted)', display: 'block', marginBottom: '4px' }}>
+              Run this command on your Windows laptop to start the agent manually:
+            </small>
+            <code style={{ fontSize: '0.8rem', color: '#60a5fa' }}>{startCommand}</code>
+          </div>
+        )}
+      </section>
 
       {/* Pairing Token Callout Card */}
       {pairingToken && (
@@ -270,12 +377,18 @@ export default function ExecutionNodesPage() {
             <tbody>
               {devices.map(dev => {
                 const isLeader = dev.is_lease_holder;
-                const isOnline = dev.status === 'ONLINE' || dev.status === 'ACTIVE';
+                const st = (dev.status || 'STOPPED').toUpperCase();
+                const isOnline = ['ACTIVE', 'CONNECTED', 'STARTING', 'STOPPING'].includes(st);
+                const badgeColor =
+                  st === 'ACTIVE' ? '#10b981' :
+                  st === 'ERROR' ? '#ef4444' :
+                  st === 'STOPPING' || st === 'STARTING' ? '#f59e0b' :
+                  st === 'CONNECTED' ? '#3b82f6' : '#9ca3af';
                 return (
                   <tr key={dev.device_id}>
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <Laptop size={16} color={isLeader ? '#10b981' : isOnline ? '#3b82f6' : '#9ca3af'} />
+                        <Laptop size={16} color={badgeColor} />
                         <div>
                           <strong>{dev.device_name}</strong>
                           <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontFamily: 'monospace' }}>
@@ -296,19 +409,18 @@ export default function ExecutionNodesPage() {
                       </small>
                     </td>
                     <td>
-                      {isLeader ? (
-                        <span className="mm-status-box live" style={{ display: 'inline-flex', padding: '2px 8px', fontSize: '0.75rem' }}>
-                          <span className="mm-status-dot live" /> ACTIVE LEADER
-                        </span>
-                      ) : isOnline ? (
-                        <span className="mm-status-box" style={{ display: 'inline-flex', padding: '2px 8px', fontSize: '0.75rem', background: 'rgba(59, 130, 246, 0.15)', borderColor: '#3b82f6', color: '#60a5fa' }}>
-                          <span className="mm-status-dot" style={{ background: '#3b82f6' }} /> ONLINE STANDBY
-                        </span>
-                      ) : (
-                        <span className="mm-status-box paper" style={{ display: 'inline-flex', padding: '2px 8px', fontSize: '0.75rem' }}>
-                          <span className="mm-status-dot paper" /> OFFLINE
-                        </span>
-                      )}
+                      <span
+                        className="mm-status-box"
+                        style={{
+                          display: 'inline-flex',
+                          padding: '2px 8px',
+                          fontSize: '0.75rem',
+                          borderColor: badgeColor,
+                          color: badgeColor,
+                        }}
+                      >
+                        <span className="mm-status-dot" style={{ background: badgeColor }} /> {st}
+                      </span>
                     </td>
                     <td>
                       <div style={{ fontSize: '0.85rem' }}>
@@ -328,25 +440,25 @@ export default function ExecutionNodesPage() {
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <div style={{ display: 'inline-flex', gap: '6px' }}>
-                        {dev.configured_role !== 'ACTIVE' ? (
+                        {!isOnline ? (
                           <button
                             type="button"
                             className="button primary"
                             style={{ padding: '4px 8px', fontSize: '0.75rem' }}
-                            onClick={() => handleActivate(dev.device_id)}
-                            title="Set as active execution machine"
+                            onClick={() => handleStartAgent(dev.device_id)}
+                            title="Prepare manual start for Execution Agent"
                           >
-                            <Power size={12} /> Activate
+                            <Power size={12} /> Start Execution Agent
                           </button>
                         ) : (
                           <button
                             type="button"
                             className="button secondary"
                             style={{ padding: '4px 8px', fontSize: '0.75rem' }}
-                            onClick={() => handleDeactivate(dev.device_id)}
-                            title="Put into standby mode"
+                            onClick={() => handleSafeStopAgent(dev.device_id)}
+                            title="Run pre-stop exposure check and stop Execution Agent"
                           >
-                            Standby
+                            Stop Execution Agent
                           </button>
                         )}
                         <button

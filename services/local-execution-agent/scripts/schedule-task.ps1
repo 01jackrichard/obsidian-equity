@@ -23,18 +23,17 @@ $Action = New-ScheduledTaskAction `
     -Execute "powershell.exe" `
     -Argument "-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `"$StartScript`"" `
     -WorkingDirectory $AgentDir
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -RestartCount 3 `
-    -RestartInterval (New-TimeSpan -Minutes 1)
+    -DontStopIfGoingOnBatteries
 
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
+# Register manual-only scheduled task (NO AtLogOn / boot trigger, NO auto-restart)
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Settings $Settings -Force | Out-Null
 Get-ScheduledTask -TaskName $TaskName | Out-Null
 
 Write-Host ""
-Write-Host "Scheduled task '$TaskName' registered successfully!" -ForegroundColor Green
-Write-Host "The agent will automatically launch on user logon in the background." -ForegroundColor White
+Write-Host "Scheduled task '$TaskName' registered for MANUAL execution only!" -ForegroundColor Green
+Write-Host "Automatic startup at Windows logon/boot is DISABLED." -ForegroundColor White
+Write-Host "To start manually: Start-ScheduledTask -TaskName '$TaskName' (or .\scripts\start.ps1)" -ForegroundColor White
 Write-Host "To remove this task, run .\scripts\unschedule-task.ps1." -ForegroundColor White
 Write-Host "==========================================================" -ForegroundColor Cyan

@@ -33,6 +33,11 @@ def parse_args():
         help="Display current machine registration and pairing status.",
     )
     parser.add_argument(
+        '--stop-check',
+        action='store_true',
+        help="Check active strategies, open broker orders, and open positions before stopping.",
+    )
+    parser.add_argument(
         '--pair',
         metavar='PAIRING_TOKEN',
         type=str,
@@ -160,6 +165,31 @@ def main():
         print(f"Public IP:       {get_public_ip() or 'Unknown'}")
         print("=" * 60 + "\n")
         return
+
+    # 5b. Handle Pre-Stop Safety Check
+    if args.stop_check:
+        import json as _json
+        from sqlalchemy import select
+        from app.db import SessionLocal, TradingSession
+        from app.worker import TERMINAL
+        with SessionLocal() as db:
+            active_sessions = list(db.scalars(select(TradingSession).where(TradingSession.state.not_in(TERMINAL))))
+            exposure = [
+                {
+                    'id': s.id,
+                    'state': s.state,
+                    'symbol': _json.loads(s.snapshot or '{}').get('symbol', '—'),
+                    'mode': _json.loads(s.snapshot or '{}').get('mode', 'paper'),
+                }
+                for s in active_sessions
+            ]
+        if exposure:
+            print(f"[WARNING] {len(exposure)} active strategy session(s) remain running:")
+            for item in exposure:
+                print(f"  - {item['symbol']} ({item['mode']}) [{item['state']}] id={item['id']}")
+            sys.exit(2)
+        print("[OK] No active strategies remain. Safe to stop.")
+        sys.exit(0)
 
     # 6. Handle Doctor
     if args.doctor:

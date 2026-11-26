@@ -28,6 +28,9 @@ class ExecutionManager:
         
         self.is_running = False
         self.has_lease = False
+        self.agent_state = 'STOPPED'
+        self.last_error: Optional[str] = None
+        self._saw_active_session = False
         self.fencing_token = 0
         self.lease_expires_at = 0.0
         self.last_lease_attempt = 0.0
@@ -50,6 +53,7 @@ class ExecutionManager:
             interval_seconds=config.heartbeat_interval_seconds,
             get_metrics_callback=self._gather_telemetry_metrics,
             on_standby_callback=self._handle_cloud_standby,
+            on_stop_requested_callback=self.stop,
         )
 
     def _setup_signal_handlers(self) -> None:
@@ -75,10 +79,16 @@ class ExecutionManager:
             'successful_ticks': self.successful_ticks,
             'failed_ticks': self.failed_ticks,
             'has_lease': self.has_lease,
-            'agent_status': 'ACTIVE' if self.has_lease else 'STANDBY',
+            'agent_status': self.agent_state,
             'active_sessions_count': self.active_sessions_count,
             'broker_connected': bool(self.ws_feed and self.ws_feed.is_connected),
             'use_websocket': self.config.use_websocket,
+            'critical_error': self.last_error,
+            'ip_mismatch': bool(
+                self.config.whitelisted_public_ip
+                and self.current_public_ip
+                and self.current_public_ip != self.config.whitelisted_public_ip
+            ),
         }
 
     def _ensure_lease(self) -> bool:
@@ -121,6 +131,7 @@ class ExecutionManager:
         """Starts the local trading execution engine."""
         self._setup_signal_handlers()
         self.is_running = True
+        self.agent_state = 'STARTING'
         self.start_time = time.time()
         import os
         os.environ['AGENT_DEVICE_ID'] = self.config.device_id
@@ -172,8 +183,11 @@ class ExecutionManager:
 
         # Check cloud lease fence
         if not self._ensure_lease():
+            self.agent_state = 'CONNECTED'
             log.debug("No active execution lease; standing by...")
             return
+
+        self.agent_state = 'ACTIVE'
 
         # Periodic fail-closed public IPv4 verification against Kite whitelist
         now = time.time()
@@ -193,18 +207,34 @@ class ExecutionManager:
         # Execute trading cycle
         try:
             # Import worker run_once
-            from app.worker import run_once
+            from app.worker import run_once, TERMINAL
+            from app.db import SessionLocal, TradingSession
+            from sqlalchemy import select, func
             ran = run_once(recover=False)
             if ran:
                 self.successful_ticks += 1
-            else:
-                # Advisory lock was held by another transaction
-                pass
+            with SessionLocal() as db:
+                active_cnt = int(
+                    db.scalar(
+                        select(func.count(TradingSession.id))
+                        .where(TradingSession.state.not_in(TERMINAL))
+                    ) or 0
+                )
+                self.active_sessions_count = active_cnt
+                if active_cnt > 0:
+                    self._saw_active_session = True
+                elif self._saw_active_session and active_cnt == 0:
+                    log.info("All authorized strategies finished with no remaining active sessions — stopping agent cleanly.")
+                    self.stop()
         except ImportError as e:
             self.failed_ticks += 1
+            self.agent_state = 'ERROR'
+            self.last_error = str(e)
             log.error(f"Cannot import core trading engine (app.worker): {e}")
         except Exception as e:
             self.failed_ticks += 1
+            self.agent_state = 'ERROR'
+            self.last_error = str(e)
             log.error(f"Error executing trading worker tick: {e}")
 
     def _run_startup_recovery(self) -> None:
@@ -221,11 +251,13 @@ class ExecutionManager:
 
     def stop(self) -> None:
         """Signals the execution loop to terminate."""
+        self.agent_state = 'STOPPING'
         self.is_running = False
 
     def _shutdown(self) -> None:
         """Performs clean shutdown and releases cloud execution lease."""
         log.info("Shutting down Matrix Market Execution Agent...")
+        self.agent_state = 'STOPPING'
         
         # Stop background feeds
         if self.ws_feed:
@@ -238,6 +270,16 @@ class ExecutionManager:
         except Exception as e:
             log.warning(f"Failed to release lease on shutdown: {e}")
 
-        # Stop heartbeat worker
+        # Stop heartbeat worker and send final STOPPED status
         self.heartbeat.stop()
+        self.agent_state = 'STOPPED'
+        try:
+            self.client.send_heartbeat(
+                status='STOPPED',
+                active_sessions_count=0,
+                broker_connected=False,
+                metrics=self._gather_telemetry_metrics(),
+            )
+        except Exception:
+            pass
         log.info("Shutdown complete.")

@@ -196,7 +196,17 @@ def create_session(strategy_id: str,request: Request,user=Depends(writer),db=Dep
         prior=db.get(TradingSession,old.session_id)
         if not prior or prior.strategy_id!=strategy.id: raise HTTPException(409,'Idempotency key belongs to a different request')
         return {'id':old.session_id,'message':'Session already active for this request.'}
-    session=TradingSession(user_id=user.id,strategy_id=strategy.id,snapshot=strategy.config)
+    session = TradingSession(
+        user_id=user.id,
+        strategy_id=strategy.id,
+        snapshot=strategy.config,
+        data=json.dumps({
+            'explicitly_authorized': True,
+            'authorized_at': now(),
+            'authorized_by': user.id,
+            'mode': config.mode,
+        }),
+    )
     db.add(session); db.flush()
     db.add(Command(user_id=user.id,session_id=session.id,kind='START',key=key)); audit(db,user.id,'START_REQUESTED',session_id=session.id)
     try: db.commit()

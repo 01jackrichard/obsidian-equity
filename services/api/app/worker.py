@@ -414,7 +414,12 @@ def _verify_execution_ownership(db, *, for_live_broker: bool = False) -> tuple[b
         return False, f"Cloud worker yielding to active local execution lease holder ({lease_holder})."
 
     if for_live_broker:
-        # Never submit live broker orders from cloud worker if any local execution device is registered
+        # Cloud Railway worker must NEVER independently submit live broker orders
+        if os.getenv('RAILWAY_ENVIRONMENT') or os.getenv('RAILWAY_SERVICE_NAME') or os.getenv('CLOUD_WORKER_DISABLE_LIVE') == '1':
+            return False, (
+                "Cloud Railway worker is not permitted to submit live broker orders. "
+                "Start the Local Execution Agent to execute live strategies."
+            )
         dev_records = list(db.scalars(select(Record).where(Record.kind == 'execution_device')))
         for r in dev_records:
             try:
@@ -1368,7 +1373,25 @@ def run_once(recover=False):
                 apply_fundamental_account_checks(db, uid, today_ist, time_ist, plan, sessions)
 
         for s in sessions:
+            d_check = json.loads(s.data or '{}')
+            if d_check.get('explicitly_authorized') is False:
+                continue
+            cfg_check = json.loads(s.snapshot or '{}')
+            if cfg_check.get('mode') == 'live' and s.state == 'DRAFT' and not d_check.get('explicitly_authorized'):
+                has_start_cmd = db.scalar(select(Command).where(Command.session_id == s.id, Command.kind == 'START'))
+                if not has_start_cmd:
+                    d_check['entry_cancelled'] = True
+                    d_check['protective_action'] = 'UNAUTHORIZED_LIVE_SESSION'
+                    s.data = json.dumps(d_check)
+                    move(db, s, 'STOPPED')
+                    continue
             if recover and s.state in {'ACTIVE', 'ENTRY_PAUSED', 'EXITING', 'RECONCILING', 'STARTING'}:
+                if cfg_check.get('mode') == 'live' and not d_check.get('explicitly_authorized'):
+                    d_check['entry_cancelled'] = True
+                    d_check['protective_action'] = 'UNAUTHORIZED_RECOVERY_BLOCKED'
+                    s.data = json.dumps(d_check)
+                    move(db, s, 'ENTRY_PAUSED')
+                    continue
                 if s.state != 'RECONCILING':
                     move(db, s, 'RECONCILING')
                 d = json.loads(s.data)
