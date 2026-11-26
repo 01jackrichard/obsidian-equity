@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from sqlalchemy import select, text
+from sqlalchemy.orm import load_only
 
 from .auth import audit
 from .brokers import BrokerError, BrokerTransportAmbiguous
@@ -37,6 +38,15 @@ from .gtt_helper import (
 
 log = logging.getLogger('hermes.worker')
 TERMINAL = {'COMPLETED', 'STOPPED', 'FAILED', 'MANUAL_INTERVENTION_REQUIRED'}
+
+
+def _get_account_status(db, user_id: str):
+    """Load only non-secret account fields required by least-privilege execution_agent role."""
+    return db.scalar(
+        select(User)
+        .options(load_only(User.id, User.disabled, User.role))
+        .where(User.id == user_id)
+    )
 
 
 def record(db, s, kind, payload):
@@ -137,7 +147,7 @@ def _step_synthetic(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         last_reconciliation=clock.isoformat(),
     )
 
-    account = db.get(User, s.user_id)
+    account = _get_account_status(db, s.user_id)
     action = protective_action(
         net,
         min(cfg.target, Decimal('100000000')),
@@ -651,7 +661,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         estimated_net=str(net),
     )
 
-    account = db.get(User, s.user_id)
+    account = _get_account_status(db, s.user_id)
     account_disabled = bool(account and account.disabled)
     if cfg.mode == 'live' and not kite_adapter and quantity > 0:
         move(db, s, 'RECONCILING')
