@@ -195,8 +195,8 @@ def agent_heartbeat(
             device['metrics'] = body.metrics
             rec.payload = json.dumps(device)
 
-    # Update universal heartbeat table
-    db.merge(Heartbeat(id=f'agent-{body.device_id}', updated=now()))
+    # Update universal heartbeat table (Heartbeat.id is VARCHAR(40))
+    db.merge(Heartbeat(id=f'agent-{body.device_id[:34]}', updated=now()))
     db.commit()
 
     lease = _get_active_lease(db)

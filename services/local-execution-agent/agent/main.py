@@ -87,6 +87,12 @@ def main():
     args = parse_args()
     config = load_agent_config()
 
+    # Propagate DPAPI-decrypted production DB and Fernet keys to app.config before importing app.worker
+    if config.database_url:
+        os.environ['DATABASE_URL'] = config.database_url
+    if config.fernet_key:
+        os.environ['ENCRYPTION_KEY'] = config.fernet_key
+
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 

@@ -31,9 +31,9 @@ GRANT SELECT, INSERT, UPDATE ON TABLE heartbeats TO execution_agent;
 -- commands: Agent checks for emergency cancel/stop signals and marks done.
 GRANT SELECT, UPDATE ON TABLE commands TO execution_agent;
 
--- users: Agent checks whether an account is administratively disabled.
--- Password hashes, roles, and security fields are NOT granted.
-GRANT SELECT (id, disabled) ON TABLE users TO execution_agent;
+-- users: Agent checks whether an account is disabled and its owner role for live_policy.
+-- Password hashes and security fields are NOT granted.
+GRANT SELECT (id, disabled, role) ON TABLE users TO execution_agent;
 
 -- broker_connections: Agent reads encrypted broker access token for Kite Connect API.
 -- Token is AES-GCM encrypted and cannot be decrypted without local ENCRYPTION_KEY.
