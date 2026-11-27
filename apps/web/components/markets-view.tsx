@@ -91,7 +91,8 @@ export default function MarketsView({
     | 'CRUDEOIL'
     | 'NATURALGAS'
     | 'GOLD'
-    | 'SILVER';
+    | 'SILVER'
+    | 'COPPER';
   const [commSymbol, setCommSymbol] = useState<CommSymbol>('CRUDEOILM');
   const [commDerivativeType, setCommDerivativeType] = useState<'FUT' | 'OPT'>('FUT');
   const [commExpiry, setCommExpiry] = useState<'CURRENT' | 'NEXT'>('CURRENT');
@@ -342,7 +343,7 @@ export default function MarketsView({
             </div>
           </div>
 
-          <MarketChart market="equity" symbol={equitySymbol} height={360} />
+          <MarketChart market="equity" symbol={equitySymbol} height={340} />
 
           <div className="mm-screener-card">
             <div className="mm-screener-hint">
@@ -431,7 +432,7 @@ export default function MarketsView({
             </label>
           </div>
 
-          <MarketChart market="index-futures" symbol={futSymbol} expiry={futExpiry || undefined} height={380} />
+          <MarketChart market="index-futures" symbol={futSymbol} expiry={futExpiry || undefined} height={340} />
         </div>
       )}
 
@@ -498,7 +499,7 @@ export default function MarketsView({
             expiry={optExpiry || undefined}
             strike={optStrike}
             optionType={optStrike ? optType : undefined}
-            height={320}
+            height={340}
           />
 
           {/* 21-strike Option Chain */}
@@ -670,6 +671,7 @@ export default function MarketsView({
               { symbol: 'NATURALGAS', name: 'Natural Gas', exchange: 'MCX', unit: '1250 mmBtu', price: null, pct_change: null, lot_size: 1250, tick_size: '0.10', signal: 'NEUTRAL', supertrend_value: null, tradingsymbol: 'NATURALGAS', chartink_url: '', source: '', feed_ok: false },
               { symbol: 'GOLD', name: 'Gold', exchange: 'MCX', unit: '1 KG (INR/10g)', price: null, pct_change: null, lot_size: 100, tick_size: '1.00', signal: 'NEUTRAL', supertrend_value: null, tradingsymbol: 'GOLD', chartink_url: '', source: '', feed_ok: false },
               { symbol: 'SILVER', name: 'Silver', exchange: 'MCX', unit: '30 KG (INR/kg)', price: null, pct_change: null, lot_size: 30, tick_size: '1.00', signal: 'NEUTRAL', supertrend_value: null, tradingsymbol: 'SILVER', chartink_url: '', source: '', feed_ok: false },
+              { symbol: 'COPPER', name: 'Copper', exchange: 'MCX', unit: '2.5 MT (INR/kg)', price: null, pct_change: null, lot_size: 2500, tick_size: '0.05', signal: 'NEUTRAL', supertrend_value: null, tradingsymbol: 'COPPER', chartink_url: '', source: '', feed_ok: false },
             ]).map(item => {
               const selected = commSymbol === item.symbol;
               const up = (item.pct_change ?? 0) >= 0;
@@ -730,7 +732,7 @@ export default function MarketsView({
             symbol={commSymbol}
             expiry={commExpiry}
             optionType={commDerivativeType === 'OPT' ? commOptionType : undefined}
-            height={380}
+            height={340}
           />
         </div>
       )}
@@ -784,7 +786,7 @@ export default function MarketsView({
             })}
           </div>
 
-          <MarketChart market="currency" symbol={currSymbol} height={380} />
+          <MarketChart market="currency" symbol={currSymbol} height={340} />
         </div>
       )}
     </div>

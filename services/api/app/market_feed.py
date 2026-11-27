@@ -65,6 +65,7 @@ COMMODITY_SPECS = {
     'NATURALGAS': {'name': 'Natural Gas', 'yahoo': 'NG=F', 'unit': '1250 mmBtu', 'lot_size': 1250, 'tick_size': '0.10', 'fx_factor': Decimal('1'), 'chartink_url': 'https://chartink.com/stocks/naturalgas.html'},
     'GOLD': {'name': 'Gold (10g ref)', 'yahoo': 'GC=F', 'unit': '100 g / 1 kg', 'lot_size': 100, 'tick_size': '1.00', 'fx_factor': Decimal('10') / Decimal('31.1034768'), 'chartink_url': 'https://chartink.com/stocks/gold.html'},
     'SILVER': {'name': 'Silver (1kg ref)', 'yahoo': 'SI=F', 'unit': '30 KG', 'lot_size': 30, 'tick_size': '1.00', 'fx_factor': Decimal('1000') / Decimal('31.1034768'), 'chartink_url': 'https://chartink.com/stocks/silver.html'},
+    'COPPER': {'name': 'Copper (2.5 MT)', 'yahoo': 'HG=F', 'unit': '2.5 MT (INR/kg)', 'lot_size': 2500, 'tick_size': '0.05', 'fx_factor': Decimal('1') / Decimal('0.45359237'), 'chartink_url': 'https://chartink.com/stocks/copper.html'},
 }
 
 CURRENCY_SPECS = {
@@ -801,6 +802,7 @@ def _fetch_public_market_data(
                 'GOLD': 78400.0,
                 'SILVERM': 92500.0,
                 'SILVER': 92500.0,
+                'COPPER': 830.0,
             }.get(symbol, 1000.0)
             y = _generate_synthetic_bars(base_ref, interval)
             conv = Decimal('1')

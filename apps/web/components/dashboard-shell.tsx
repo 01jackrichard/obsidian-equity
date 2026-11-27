@@ -5,7 +5,7 @@ import {useEffect,useState} from 'react';
 import {
   LayoutDashboard,ChartNoAxesCombined,Layers,Activity,Link2,
   BarChart3,Settings,ChevronRight,LogOut,Menu,X,OctagonX,AlertTriangle,
-  CheckCircle2,PanelLeftClose,PanelLeftOpen
+  CheckCircle2,PanelLeftClose,PanelLeftOpen,TrendingUp
 } from 'lucide-react';
 import {Brand} from './public-nav';
 import {sections,topSections,bottomSections,titles,shortTitles,route} from '@/lib/navigation';
@@ -16,6 +16,8 @@ const iconMap: Record<string, React.ComponentType<{size?: number; className?: st
   overview: LayoutDashboard,
   markets: ChartNoAxesCombined,
   trade: Layers,
+  'nifty50-auto-trade': TrendingUp,
+  'fo-auto-trade': BarChart3,
   sessions: Activity,
   zerodha: Link2,
   'master-dashboard': BarChart3,

@@ -34,6 +34,7 @@ import ZerodhaPage from './zerodha-page';
 import SettingsPage from './settings-page';
 import PersonalisedDashboard from './personalised-dashboard';
 import ExecutionNodesPage from './execution-nodes';
+import Nifty50Screener from './nifty50-screener';
 
 const TERMINAL_STATES = new Set([
   'COMPLETED',
@@ -422,6 +423,54 @@ export default function Workspace({ slug }: { slug: string }) {
             </div>
           </section>
         )}
+      </div>
+    );
+  }
+
+  // Route 2B: AUTO TRADE NIFTY 50 STOCKS
+  if (slug === 'nifty50-auto-trade') {
+    return (
+      <div className="mm-page-stack">
+        <section className="mm-card">
+          <div className="mm-card-head">
+            <div className="mm-card-head-titles">
+              <span className="mm-eyebrow">NIFTY 50 CONSTITUENTS · AUTOMATED EQUITY</span>
+              <h2>Auto trade NIFTY 50 Stocks</h2>
+              <p>
+                Monitor live Nifty 50 stock quotes and launch automated equity trades directly into
+                the background execution engine.
+              </p>
+            </div>
+            <Link href={route('trade')} className="mm-link">
+              Open Auto-Trade Builder <ArrowUpRight size={14} />
+            </Link>
+          </div>
+          <Nifty50Screener />
+        </section>
+      </div>
+    );
+  }
+
+  // Route 2C: AUTO TRADE ALL F&O STOCKS
+  if (slug === 'fo-auto-trade') {
+    return (
+      <div className="mm-page-stack">
+        <section className="mm-card">
+          <div className="mm-card-head">
+            <div className="mm-card-head-titles">
+              <span className="mm-eyebrow">ALL F&amp;O CONSTITUENTS · AUTOMATED EQUITY</span>
+              <h2>Auto trade All F&amp;O Stocks</h2>
+              <p>
+                Monitor all 218 F&amp;O-eligible NSE stocks and launch automated equity trades
+                directly into the background execution engine.
+              </p>
+            </div>
+            <Link href={route('trade')} className="mm-link">
+              Open Auto-Trade Builder <ArrowUpRight size={14} />
+            </Link>
+          </div>
+          <Nifty50Screener initialUniverse="all_fo" />
+        </section>
       </div>
     );
   }

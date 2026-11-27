@@ -15,7 +15,7 @@ export default function MarketChart({
   optionType,
   initialInterval = '5m',
   showTradeAction = true,
-  height = 360,
+  height = 340,
 }: {
   market: MarketKind;
   symbol: string;

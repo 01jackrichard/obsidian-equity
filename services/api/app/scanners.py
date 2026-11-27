@@ -122,12 +122,25 @@ COMMODITIES_INFO = {
         'chartink_url': 'https://chartink.com/stocks/silver.html',
         'default_timeframe': '15m',
         'default_condition': 'supertrend_cross'
+    },
+    'COPPER': {
+        'symbol': 'COPPER',
+        'name': 'Copper (2.5 MT)',
+        'exchange': 'MCX',
+        'segment': 'Base Metals',
+        'unit': '2.5 MT',
+        'lot_size': 2500,
+        'tick_size': '0.05',
+        'base_price': '830.00',
+        'chartink_url': 'https://chartink.com/stocks/copper.html',
+        'default_timeframe': '15m',
+        'default_condition': 'supertrend_cross'
     }
 }
 
 
 class CommodityScanToggle(Strict):
-    symbol: Literal['CRUDEOIL', 'NATURALGAS', 'GOLD', 'SILVER', 'CRUDEOILM', 'NATURALGASM', 'GOLDM', 'SILVERM']
+    symbol: Literal['CRUDEOIL', 'NATURALGAS', 'GOLD', 'SILVER', 'COPPER', 'CRUDEOILM', 'NATURALGASM', 'GOLDM', 'SILVERM']
     active: bool
     timeframe: Literal[
         '1m', '2m', '3m', '4m', '5m', '15m', '30m',

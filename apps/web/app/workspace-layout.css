@@ -2955,6 +2955,19 @@ div.mm-eyebrow {
   border-radius: 8px;
   overflow: hidden;
 }
+.mm-chart-canvas table,
+.mm-chart-canvas tr,
+.mm-chart-canvas td,
+.mm-chart-canvas th {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  max-width: none;
+  background: transparent;
+}
+.mm-chart-canvas tr:hover {
+  background: transparent;
+}
 
 /* Instrument Cards & Option Chain */
 .mm-cards-grid {
@@ -3162,9 +3175,59 @@ div.mm-eyebrow {
 /* Auto-Trade Builder */
 .mm-builder-grid {
   display: grid;
-  grid-template-columns: 1.05fr 1fr;
+  grid-template-columns: 1fr;
   gap: 20px;
   align-items: start;
+}
+.mm-builder-chart-wide {
+  grid-column: 1 / -1;
+}
+.mm-single-line-row {
+  display: grid;
+  grid-template-columns: 98px 54px 66px minmax(118px, 1.3fr) 68px 66px 58px 60px 72px minmax(96px, 1fr);
+  gap: 6px;
+  align-items: end;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.mm-single-line-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  color: #94a3b8;
+  min-width: 0;
+}
+.mm-single-line-row label > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mm-single-line-row input,
+.mm-single-line-row select {
+  width: 100%;
+  min-width: 0;
+  background: #080b12;
+  border: 1px solid #243047;
+  color: #f8fafc;
+  padding: 5px 6px !important;
+  border-radius: 7px;
+  font-size: 12px;
+  height: 34px !important;
+  min-height: 34px !important;
+  line-height: 22px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+}
+.mm-single-line-row .mm-side-pills {
+  gap: 4px;
+}
+.mm-single-line-row .mm-side-pills button {
+  padding: 6px 4px;
+  font-size: 11px;
+  height: 34px;
 }
 .mm-builder-card,
 .mm-rule-summary {

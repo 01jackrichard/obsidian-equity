@@ -149,7 +149,8 @@ export const markets = [
       { id: 'CRUDEOIL', name: 'Crude Oil (Standard)', detail: 'Energy · 100 BBL' },
       { id: 'NATURALGAS', name: 'Natural Gas (Standard)', detail: 'Energy · 1250 mmBtu' },
       { id: 'GOLD', name: 'Gold (Standard)', detail: 'Precious metal · 1 KG' },
-      { id: 'SILVER', name: 'Silver (Standard)', detail: 'Precious metal · 30 KG' }
+      { id: 'SILVER', name: 'Silver (Standard)', detail: 'Precious metal · 30 KG' },
+      { id: 'COPPER', name: 'Copper', detail: 'Base metal · 2.5 MT (INR/kg)' }
     ],
     types: ['future', 'call', 'put']
   },
@@ -234,7 +235,7 @@ export const timeframeLabel = (t: string) => {
 };
 
 export interface CommodityScannerItem {
-  symbol: 'CRUDEOIL' | 'NATURALGAS' | 'GOLD' | 'SILVER' | 'CRUDEOILM' | 'NATURALGASM' | 'GOLDM' | 'SILVERM';
+  symbol: 'CRUDEOIL' | 'NATURALGAS' | 'GOLD' | 'SILVER' | 'COPPER' | 'CRUDEOILM' | 'NATURALGASM' | 'GOLDM' | 'SILVERM';
   name: string;
   exchange: string;
   segment: string;

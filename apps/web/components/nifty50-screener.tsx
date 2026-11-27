@@ -155,13 +155,15 @@ export default function Nifty50Screener({
   publicView = false,
   onSelectSymbol,
   selectedSymbol,
+  initialUniverse = 'nifty50',
 }: {
   publicView?: boolean;
   onSelectSymbol?: (symbol: string, lotSize?: number | null) => void;
   selectedSymbol?: string;
+  initialUniverse?: EquityUniverse;
 }) {
-  const [universe, setUniverse] = useState<EquityUniverse>('nifty50');
-  const [rows, setRows] = useState<Nifty50StockRow[]>(() => buildInitialRows('nifty50'));
+  const [universe, setUniverse] = useState<EquityUniverse>(initialUniverse);
+  const [rows, setRows] = useState<Nifty50StockRow[]>(() => buildInitialRows(initialUniverse));
   const [feedStatus, setFeedStatus] = useState<'LIVE' | 'PARTIAL' | 'OFFLINE' | 'PUBLIC'>(
     publicView ? 'PUBLIC' : 'OFFLINE'
   );

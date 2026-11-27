@@ -47,6 +47,7 @@ const LOT_SIZES: Record<string, number> = {
   NATURALGAS: 1250,
   GOLD: 100,
   SILVER: 30,
+  COPPER: 2500,
   USDINR: 1000,
   EURINR: 1000,
   GBPINR: 1000,
@@ -55,17 +56,19 @@ const LOT_SIZES: Record<string, number> = {
 
 type ConditionType =
   | 'IMMEDIATE'
+  | 'LIMIT'
   | 'PRICE_GTE'
   | 'PRICE_LTE'
   | 'SUPERTREND_BULLISH'
   | 'SUPERTREND_BEARISH';
 
 const CONDITION_META: { id: ConditionType; label: string; hint: string }[] = [
-  { id: 'IMMEDIATE', label: 'Enter Immediately (Market Price)', hint: 'Worker executes immediately on next 2s cycle at live price' },
-  { id: 'PRICE_GTE', label: 'Price Breaks Above (≥)', hint: 'Wait in background until live price reaches or exceeds target price' },
-  { id: 'PRICE_LTE', label: 'Price Drops Below (≤)', hint: 'Wait in background until live price drops to or below threshold' },
-  { id: 'SUPERTREND_BULLISH', label: 'Supertrend (10,3) Bullish', hint: 'Wait for Supertrend bullish regime on chosen candle timeframe' },
-  { id: 'SUPERTREND_BEARISH', label: 'Supertrend (10,3) Bearish', hint: 'Wait for Supertrend bearish regime on chosen candle timeframe' },
+  { id: 'IMMEDIATE', label: 'Immediate (Market)', hint: 'Worker executes immediately on next 2s cycle at live price' },
+  { id: 'LIMIT', label: 'Limit', hint: 'Wait in background until live price reaches your limit price (≤ for BUY, ≥ for SELL)' },
+  { id: 'PRICE_GTE', label: 'Price ≥ Target', hint: 'Wait in background until live price reaches or exceeds target price' },
+  { id: 'PRICE_LTE', label: 'Price ≤ Target', hint: 'Wait in background until live price drops to or below threshold' },
+  { id: 'SUPERTREND_BULLISH', label: 'Supertrend Bullish', hint: 'Wait for Supertrend (10,3) bullish regime on chosen candle timeframe' },
+  { id: 'SUPERTREND_BEARISH', label: 'Supertrend Bearish', hint: 'Wait for Supertrend (10,3) bearish regime on chosen candle timeframe' },
 ];
 
 function makeIdempotencyKey(): string {
@@ -147,7 +150,7 @@ export default function AutoTradeBuilder({
       if (m === 'index-futures' || m === 'index-options') {
         setSymbol(s === 'BANKNIFTY' ? 'BANKNIFTY' : 'NIFTY');
       } else if (m === 'commodities') {
-        setSymbol(s && ['CRUDEOIL', 'NATURALGAS', 'GOLD', 'SILVER', 'CRUDEOILM', 'NATURALGASM', 'GOLDM', 'SILVERM'].includes(s) ? s : 'CRUDEOILM');
+        setSymbol(s && ['CRUDEOIL', 'NATURALGAS', 'GOLD', 'SILVER', 'COPPER', 'CRUDEOILM', 'NATURALGASM', 'GOLDM', 'SILVERM'].includes(s) ? s : 'CRUDEOILM');
         if (ot === 'CE' || ot === 'PE') {
           setCommDerivativeType('OPT');
           setOptionType(ot);
@@ -302,8 +305,8 @@ export default function AutoTradeBuilder({
         return;
       }
     }
-    if ((conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && (!threshold || Number(threshold) <= 0)) {
-      setError('Enter a positive trigger price for your entry condition.');
+    if ((conditionType === 'LIMIT' || conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && (!threshold || Number(threshold) <= 0)) {
+      setError('Enter a positive limit or trigger price for your entry condition.');
       return;
     }
     if (mode === 'live') {
@@ -345,7 +348,7 @@ export default function AutoTradeBuilder({
       lot_size: lotSize,
       quantity: totalQty,
       timeframe,
-      condition_type: conditionType,
+      condition_type: conditionType === 'LIMIT' ? (side === 'BUY' ? 'PRICE_LTE' : 'PRICE_GTE') : conditionType,
       atr_period: 10,
       st_multiplier: '3',
       expiry: effectiveExpiry,
@@ -367,11 +370,13 @@ export default function AutoTradeBuilder({
       fault: 'none',
     };
 
-    if (conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') {
+    if (conditionType === 'LIMIT' || conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') {
+      const operator =
+        conditionType === 'LIMIT' ? (side === 'BUY' ? 'lte' : 'gte') : conditionType === 'PRICE_GTE' ? 'gte' : 'lte';
       payload.entry_rule = {
         version: 1,
         field: 'market_price',
-        operator: conditionType === 'PRICE_GTE' ? 'gte' : 'lte',
+        operator,
         threshold: String(threshold),
         timeframe,
         max_age_seconds: 60,
@@ -410,7 +415,7 @@ export default function AutoTradeBuilder({
 
   return (
     <div className="mm-builder-grid">
-      {/* Left: Configuration Form */}
+      {/* Configuration Form */}
       <form className="mm-builder-card" onSubmit={handleLaunch}>
         <div className="mm-builder-head">
           <div className="mm-card-head-titles">
@@ -423,19 +428,8 @@ export default function AutoTradeBuilder({
           </div>
         </div>
 
-        {/* 1. Execution Mode: Paper vs Zerodha Live */}
+        {/* 1. Execution Mode: Zerodha Live vs Paper */}
         <div className="mm-mode-switch">
-          <button
-            type="button"
-            className={`mm-mode-opt ${mode === 'paper' ? 'active paper' : ''}`}
-            onClick={() => {
-              setMode('paper');
-              setConfirmLive(false);
-            }}
-          >
-            <strong>Paper Test (Real Data · Virtual Money)</strong>
-            <small>Live market candles &amp; real P&amp;L simulation without risking capital</small>
-          </button>
           <button
             type="button"
             className={`mm-mode-opt ${mode === 'live' ? 'active live' : ''}`}
@@ -447,6 +441,17 @@ export default function AutoTradeBuilder({
                 ? `Connected as ${broker.account}`
                 : 'Connect Zerodha account first'}
             </small>
+          </button>
+          <button
+            type="button"
+            className={`mm-mode-opt ${mode === 'paper' ? 'active paper' : ''}`}
+            onClick={() => {
+              setMode('paper');
+              setConfirmLive(false);
+            }}
+          >
+            <strong>Paper Test (Real Data · Virtual Money)</strong>
+            <small>Live market candles &amp; real P&amp;L simulation without risking capital</small>
           </button>
         </div>
 
@@ -520,6 +525,7 @@ export default function AutoTradeBuilder({
                   <option value="NATURALGAS">Natural Gas Standard (NATURALGAS · Lot 1250 mmBtu)</option>
                   <option value="GOLD">Gold Standard (GOLD · Lot 100 / 1kg)</option>
                   <option value="SILVER">Silver Standard (SILVER · Lot 30 / 30kg)</option>
+                  <option value="COPPER">Copper (COPPER · Lot 2500 / 2.5 MT)</option>
                 </optgroup>
               </select>
             </label>
@@ -694,9 +700,9 @@ export default function AutoTradeBuilder({
           </div>
         )}
 
-        {/* 3. Side, Quantity, Product */}
-        <div className="mm-form-grid cols-3">
-          <label>
+        {/* 3. Single-Line Trade Controls: Direction, Quantity, Product, Entry, Timeframe, Target, SL, Trail, Duration, Label */}
+        <div className="mm-single-line-row">
+          <label className="mm-sl-dir">
             <span>Direction</span>
             <div className="mm-side-pills">
               <button
@@ -704,21 +710,21 @@ export default function AutoTradeBuilder({
                 className={side === 'BUY' ? 'active buy' : ''}
                 onClick={() => setSide('BUY')}
               >
-                <TrendingUp size={14} /> BUY
+                <TrendingUp size={12} /> BUY
               </button>
               <button
                 type="button"
                 className={side === 'SELL' ? 'active sell' : ''}
                 onClick={() => setSide('SELL')}
               >
-                <TrendingDown size={14} /> SELL
+                <TrendingDown size={12} /> SELL
               </button>
             </div>
           </label>
 
           {market === 'equity' ? (
-            <label>
-              <span>Quantity (Shares)</span>
+            <label className="mm-sl-qty">
+              <span>Qty</span>
               <input
                 type="number"
                 min={1}
@@ -729,8 +735,8 @@ export default function AutoTradeBuilder({
               />
             </label>
           ) : (
-            <label>
-              <span>Lots (× {lotSize} = {totalQty})</span>
+            <label className="mm-sl-qty" title={`Lots (× ${lotSize} = ${totalQty} qty)`}>
+              <span>Lots</span>
               <input
                 type="number"
                 min={1}
@@ -742,19 +748,16 @@ export default function AutoTradeBuilder({
             </label>
           )}
 
-          <label>
-            <span>Product Type</span>
+          <label className="mm-sl-prod">
+            <span>Product</span>
             <select value={product} onChange={e => setProduct(e.target.value as 'MIS' | 'NRML' | 'CNC')}>
-              <option value="MIS">MIS (Intraday)</option>
-              <option value="NRML">NRML (Overnight F&amp;O/MCX)</option>
-              {market === 'equity' && <option value="CNC">CNC (Equity Delivery)</option>}
+              <option value="MIS">MIS</option>
+              <option value="NRML">NRML</option>
+              {market === 'equity' && <option value="CNC">CNC</option>}
             </select>
           </label>
-        </div>
 
-        {/* 4. Entry Condition */}
-        <div className="mm-form-grid">
-          <label>
+          <label className="mm-sl-entry" title={CONDITION_META.find(c => c.id === conditionType)?.hint}>
             <span>Entry Condition</span>
             <select
               value={conditionType}
@@ -764,13 +767,10 @@ export default function AutoTradeBuilder({
                 <option key={c.id} value={c.id}>{c.label}</option>
               ))}
             </select>
-            <small className="mm-field-hint">
-              {CONDITION_META.find(c => c.id === conditionType)?.hint}
-            </small>
           </label>
 
-          <label>
-            <span>Candle Timeframe (All 18 granularities)</span>
+          <label className="mm-sl-tf">
+            <span>Timeframe</span>
             <select
               value={timeframe}
               onChange={e => setTimeframe(e.target.value)}
@@ -780,8 +780,8 @@ export default function AutoTradeBuilder({
                   {cat.items.map(tf => {
                     const meta = timeframeDetails[tf];
                     return (
-                      <option key={tf} value={tf}>
-                        {meta.fullLabel} ({tf})
+                      <option key={tf} value={tf} title={meta.fullLabel}>
+                        {tf}
                       </option>
                     );
                   })}
@@ -789,13 +789,80 @@ export default function AutoTradeBuilder({
               ))}
             </select>
           </label>
+
+          <label className="mm-sl-num">
+            <span>Target (₹)</span>
+            <input
+              type="number"
+              step="10"
+              min="1"
+              value={targetProfit}
+              onChange={e => setTargetProfit(e.target.value)}
+              required
+            />
+          </label>
+
+          <label className="mm-sl-num">
+            <span>SL (₹)</span>
+            <input
+              type="number"
+              step="10"
+              min="1"
+              value={maxLoss}
+              onChange={e => setMaxLoss(e.target.value)}
+              required
+            />
+          </label>
+
+          <label className="mm-sl-num">
+            <span>Trail (₹)</span>
+            <input
+              type="number"
+              step="10"
+              min="1"
+              placeholder="Opt."
+              value={trailingStopLoss}
+              onChange={e => setTrailingStopLoss(e.target.value)}
+            />
+          </label>
+
+          <label className="mm-sl-dur">
+            <span>Duration</span>
+            <select
+              value={String(durationMinutes)}
+              onChange={e => setDurationMinutes(Number(e.target.value))}
+            >
+              <option value="30">30 Min</option>
+              <option value="60">1 Hr</option>
+              <option value="180">3 Hrs</option>
+              <option value="360">6 Hrs</option>
+              <option value="720">12 Hrs</option>
+            </select>
+          </label>
+
+          <label className="mm-sl-label">
+            <span>Session Label</span>
+            <input
+              value={tradeName}
+              onChange={e => setTradeName(e.target.value)}
+              placeholder="Label"
+            />
+          </label>
         </div>
 
-        {(conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && (
+        <small className="mm-field-hint">
+          {CONDITION_META.find(c => c.id === conditionType)?.hint}
+        </small>
+
+        {(conditionType === 'LIMIT' || conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && (
           <div className="mm-form-grid">
             <label>
               <span>
-                Trigger Price (₹) — {conditionType === 'PRICE_GTE' ? 'Enter when price ≥' : 'Enter when price ≤'}
+                {conditionType === 'LIMIT'
+                  ? side === 'BUY'
+                    ? 'Limit Price (₹) — Buy when price ≤'
+                    : 'Limit Price (₹) — Sell when price ≥'
+                  : `Trigger Price (₹) — ${conditionType === 'PRICE_GTE' ? 'Enter when price ≥' : 'Enter when price ≤'}`}
               </span>
               <input
                 type="number"
@@ -810,64 +877,53 @@ export default function AutoTradeBuilder({
           </div>
         )}
 
-        {/* 5. Profit Target, Stop Loss, Exit Window */}
-        <div className="mm-form-grid cols-3">
-          <label>
-            <span>Profit Target (₹)</span>
-            <input
-              type="number"
-              step="10"
-              min="1"
-              value={targetProfit}
-              onChange={e => setTargetProfit(e.target.value)}
-              required
-            />
-          </label>
-          <label>
-            <span>Stop Loss (₹)</span>
-            <input
-              type="number"
-              step="10"
-              min="1"
-              value={maxLoss}
-              onChange={e => setMaxLoss(e.target.value)}
-              required
-            />
-          </label>
-          <label>
-            <span>Trailing Stop (₹) <small style={{ opacity: 0.6 }}>(Optional)</small></span>
-            <input
-              type="number"
-              step="10"
-              min="1"
-              placeholder="e.g. 500 (lock in profit)"
-              value={trailingStopLoss}
-              onChange={e => setTrailingStopLoss(e.target.value)}
-            />
-          </label>
-          <label>
-            <span>Max Monitoring Duration</span>
-            <select
-              value={String(durationMinutes)}
-              onChange={e => setDurationMinutes(Number(e.target.value))}
-            >
-              <option value="30">30 Minutes</option>
-              <option value="60">1 Hour</option>
-              <option value="180">3 Hours</option>
-              <option value="360">6 Hours (Full Session)</option>
-              <option value="720">12 Hours (MCX Evening)</option>
-            </select>
-          </label>
+        <div className="mm-builder-chart-wide">
+          <MarketChart
+            market={market}
+            symbol={symbol.trim().toUpperCase() || 'RELIANCE'}
+            expiry={market === 'index-futures' || market === 'index-options' ? expiry || undefined : undefined}
+            strike={market === 'index-options' && strike ? Number(strike) : undefined}
+            optionType={market === 'index-options' && strike ? optionType : undefined}
+            initialInterval={timeframe}
+            showTradeAction={false}
+            height={340}
+          />
         </div>
 
-        <label className="mm-full-label">
-          <span>Session Label (optional)</span>
-          <input
-            value={tradeName}
-            onChange={e => setTradeName(e.target.value)}
-            placeholder={`e.g. ${side} ${symbol} Morning Breakout`}
-          />
-        </label>
+        <div className="mm-rule-summary">
+          <h3><Activity size={16} /> Background Execution Plan</h3>
+          <ul>
+            <li>
+              <span>Contract</span>
+              <strong>{liveSnapshot?.tradingsymbol || symbol.toUpperCase()} ({exchange})</strong>
+            </li>
+            <li>
+              <span>Order</span>
+              <strong>{side} {totalQty} qty ({product}) · {mode === 'live' ? 'ZERODHA REAL' : 'PAPER TEST'}</strong>
+            </li>
+            <li>
+              <span>Entry Rule</span>
+              <strong>
+                {conditionType}
+                {(conditionType === 'LIMIT' || conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && threshold ? ` @ ₹${threshold}` : ''}
+              </strong>
+            </li>
+            <li>
+              <span>Auto-Exit Profit</span>
+              <strong className="pos">+ ₹{Number(targetProfit || 0).toLocaleString('en-IN')}</strong>
+            </li>
+            <li>
+              <span>Auto-Exit Stop Loss</span>
+              <strong className="neg">- ₹{Number(maxLoss || 0).toLocaleString('en-IN')}</strong>
+            </li>
+            {trailingStopLoss && Number(trailingStopLoss) > 0 && (
+              <li>
+                <span>Trailing Stop Loss</span>
+                <strong className="accent">₹{Number(trailingStopLoss).toLocaleString('en-IN')} trail</strong>
+              </li>
+            )}
+          </ul>
+        </div>
 
         {mode === 'live' && (
           <label className="mm-live-confirm">
@@ -920,55 +976,6 @@ export default function AutoTradeBuilder({
           </Button>
         </div>
       </form>
-
-      {/* Right: Live Chart + Rule Preview */}
-      <div className="mm-builder-preview">
-        <MarketChart
-          market={market}
-          symbol={symbol.trim().toUpperCase() || 'RELIANCE'}
-          expiry={market === 'index-futures' || market === 'index-options' ? expiry || undefined : undefined}
-          strike={market === 'index-options' && strike ? Number(strike) : undefined}
-          optionType={market === 'index-options' && strike ? optionType : undefined}
-          initialInterval={timeframe}
-          showTradeAction={false}
-          height={360}
-        />
-
-        <div className="mm-rule-summary">
-          <h3><Activity size={16} /> Background Execution Plan</h3>
-          <ul>
-            <li>
-              <span>Contract</span>
-              <strong>{liveSnapshot?.tradingsymbol || symbol.toUpperCase()} ({exchange})</strong>
-            </li>
-            <li>
-              <span>Order</span>
-              <strong>{side} {totalQty} qty ({product}) · {mode === 'live' ? 'ZERODHA REAL' : 'PAPER TEST'}</strong>
-            </li>
-            <li>
-              <span>Entry Rule</span>
-              <strong>
-                {conditionType}
-                {(conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && threshold ? ` @ ₹${threshold}` : ''}
-              </strong>
-            </li>
-            <li>
-              <span>Auto-Exit Profit</span>
-              <strong className="pos">+ ₹{Number(targetProfit || 0).toLocaleString('en-IN')}</strong>
-            </li>
-            <li>
-              <span>Auto-Exit Stop Loss</span>
-              <strong className="neg">- ₹{Number(maxLoss || 0).toLocaleString('en-IN')}</strong>
-            </li>
-            {trailingStopLoss && Number(trailingStopLoss) > 0 && (
-              <li>
-                <span>Trailing Stop Loss</span>
-                <strong className="accent">₹{Number(trailingStopLoss).toLocaleString('en-IN')} trail</strong>
-              </li>
-            )}
-          </ul>
-        </div>
-      </div>
     </div>
   );
 }

@@ -9,7 +9,7 @@ CATALOG={
  'equity':{'label':'Equity','exchange':'NSE','underlyings':['RELIANCE','TCS','HDFCBANK','ICICIBANK','INFY','TATAMOTORS','SBIN','BHARTIARTL','ITC','LT','CUSTOM'],'types':['equity']},
  'index-futures':{'label':'Index futures','exchange':'NFO','underlyings':['NIFTY','BANKNIFTY'],'types':['future']},
  'index-options':{'label':'Index options','exchange':'NFO','underlyings':['NIFTY','BANKNIFTY'],'types':['call','put']},
- 'commodities':{'label':'Commodities','exchange':'MCX','underlyings':['CRUDEOILM','NATURALGASM','GOLDM','SILVERM','CRUDEOIL','NATURALGAS','GOLD','SILVER'],'types':['future','call','put']},
+ 'commodities':{'label':'Commodities','exchange':'MCX','underlyings':['CRUDEOILM','NATURALGASM','GOLDM','SILVERM','CRUDEOIL','NATURALGAS','GOLD','SILVER','COPPER'],'types':['future','call','put']},
  'currency':{'label':'Currency','exchange':'CDS','underlyings':['USDINR','EURINR','GBPINR','JPYINR'],'types':['future','call','put']}
 }
 TIMEFRAMES=['1m','2m','3m','4m','5m','15m','30m','1h','2h','3h','4h','1d','1w','1mo','3mo','4mo','6mo','12mo']
