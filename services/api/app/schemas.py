@@ -108,7 +108,10 @@ class StrategyInput(Strict):
         '1d', '1w',
         '1mo', '3mo', '4mo', '6mo', '12mo'
     ] = '5m'
-    condition_type: Literal['PRICE_GTE', 'PRICE_LTE', 'IMMEDIATE', 'SUPERTREND_BULLISH', 'SUPERTREND_BEARISH'] = 'PRICE_GTE'
+    condition_type: Literal[
+        'PRICE_GTE', 'PRICE_LTE', 'IMMEDIATE', 'CANDLE_BREAKOUT', 'SUPERTREND_BULLISH', 'SUPERTREND_BEARISH',
+        'MA_CROSS_9_26', 'MA_CROSS_10_31', 'MA_CROSS_10_50', 'MA_CROSS_20_50', 'MA_CROSS_50_100', 'MA_CROSS_100_200'
+    ] = 'PRICE_GTE'
     atr_period: int = Field(default=10, ge=2, le=100)
     st_multiplier: Decimal = Field(default=Decimal('3'), gt=0, le=20, decimal_places=4)
     expiry: str | None = Field(default=None, max_length=20)

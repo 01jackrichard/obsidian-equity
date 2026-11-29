@@ -57,18 +57,32 @@ const LOT_SIZES: Record<string, number> = {
 type ConditionType =
   | 'IMMEDIATE'
   | 'LIMIT'
+  | 'CANDLE_BREAKOUT'
   | 'PRICE_GTE'
   | 'PRICE_LTE'
   | 'SUPERTREND_BULLISH'
-  | 'SUPERTREND_BEARISH';
+  | 'SUPERTREND_BEARISH'
+  | 'MA_CROSS_9_26'
+  | 'MA_CROSS_10_31'
+  | 'MA_CROSS_10_50'
+  | 'MA_CROSS_20_50'
+  | 'MA_CROSS_50_100'
+  | 'MA_CROSS_100_200';
 
 const CONDITION_META: { id: ConditionType; label: string; hint: string }[] = [
   { id: 'IMMEDIATE', label: 'Immediate (Market)', hint: 'Worker executes immediately on next 2s cycle at live price' },
   { id: 'LIMIT', label: 'Limit', hint: 'Wait in background until live price reaches your limit price (≤ for BUY, ≥ for SELL)' },
+  { id: 'CANDLE_BREAKOUT', label: 'Candle High/Low Breakout', hint: 'Enter BUY on previous candle High breakout, or SELL on previous candle Low breakout across any selected timeframe' },
   { id: 'PRICE_GTE', label: 'Price ≥ Target', hint: 'Wait in background until live price reaches or exceeds target price' },
   { id: 'PRICE_LTE', label: 'Price ≤ Target', hint: 'Wait in background until live price drops to or below threshold' },
   { id: 'SUPERTREND_BULLISH', label: 'Supertrend Bullish', hint: 'Wait for Supertrend (10,3) bullish regime on chosen candle timeframe' },
   { id: 'SUPERTREND_BEARISH', label: 'Supertrend Bearish', hint: 'Wait for Supertrend (10,3) bearish regime on chosen candle timeframe' },
+  { id: 'MA_CROSS_9_26', label: 'MA CROSS (9, 26)', hint: 'Wait for 9/26 Moving Average crossover on chosen candle timeframe' },
+  { id: 'MA_CROSS_10_31', label: 'MA CROSS (10, 31)', hint: 'Wait for 10/31 Moving Average crossover on chosen candle timeframe' },
+  { id: 'MA_CROSS_10_50', label: 'MA CROSS (10, 50)', hint: 'Wait for 10/50 Moving Average crossover on chosen candle timeframe' },
+  { id: 'MA_CROSS_20_50', label: 'MA CROSS (20, 50)', hint: 'Wait for 20/50 Moving Average crossover on chosen candle timeframe' },
+  { id: 'MA_CROSS_50_100', label: 'MA CROSS (50, 100)', hint: 'Wait for 50/100 Moving Average crossover on chosen candle timeframe' },
+  { id: 'MA_CROSS_100_200', label: 'MA CROSS (100, 200)', hint: 'Wait for 100/200 Moving Average crossover on chosen candle timeframe' },
 ];
 
 function makeIdempotencyKey(): string {
@@ -266,6 +280,12 @@ export default function AutoTradeBuilder({
   const totalQty = market === 'equity' ? Math.max(1, equityQty) : Math.max(1, lots) * lotSize;
   const estPrice = liveSnapshot?.price || 0;
   const estNotional = estPrice * totalQty;
+  const liveVolume =
+    liveSnapshot?.volume && liveSnapshot.volume > 0
+      ? liveSnapshot.volume
+      : liveSnapshot?.bars?.length
+        ? liveSnapshot.bars[liveSnapshot.bars.length - 1]?.volume ?? null
+        : null;
 
   const isOption = market === 'index-options' || (market === 'commodities' && commDerivativeType === 'OPT');
   const contractType: 'equity' | 'future' | 'call' | 'put' =
@@ -763,10 +783,36 @@ export default function AutoTradeBuilder({
               value={conditionType}
               onChange={e => setConditionType(e.target.value as ConditionType)}
             >
-              {CONDITION_META.map(c => (
-                <option key={c.id} value={c.id}>{c.label}</option>
-              ))}
+              {CONDITION_META.map(c => {
+                const tfLabel = timeframeDetails[timeframe]?.shortLabel || timeframe;
+                const label =
+                  c.id === 'CANDLE_BREAKOUT'
+                    ? `${tfLabel} ${side === 'BUY' ? 'High' : 'Low'} Breakout`
+                    : c.id === 'SUPERTREND_BULLISH'
+                      ? `${tfLabel} Supertrend Bullish Breakout`
+                      : c.id === 'SUPERTREND_BEARISH'
+                        ? `${tfLabel} Supertrend Bearish Breakout`
+                        : c.label;
+                return (
+                  <option key={c.id} value={c.id}>
+                    {label}
+                  </option>
+                );
+              })}
             </select>
+          </label>
+
+          <label
+            className="mm-sl-vol"
+            title={liveVolume != null ? `Live Volume: ${liveVolume.toLocaleString('en-IN')}` : 'Live Volume unavailable'}
+          >
+            <span>Volume</span>
+            <input
+              type="text"
+              readOnly
+              value={liveVolume != null ? liveVolume.toLocaleString('en-IN') : '—'}
+              aria-label="Live Volume"
+            />
           </label>
 
           <label className="mm-sl-tf">
@@ -781,7 +827,7 @@ export default function AutoTradeBuilder({
                     const meta = timeframeDetails[tf];
                     return (
                       <option key={tf} value={tf} title={meta.fullLabel}>
-                        {tf}
+                        {meta.shortLabel}
                       </option>
                     );
                   })}
@@ -837,6 +883,7 @@ export default function AutoTradeBuilder({
               <option value="180">3 Hrs</option>
               <option value="360">6 Hrs</option>
               <option value="720">12 Hrs</option>
+              <option value="900">15 Hrs</option>
             </select>
           </label>
 
@@ -851,7 +898,17 @@ export default function AutoTradeBuilder({
         </div>
 
         <small className="mm-field-hint">
-          {CONDITION_META.find(c => c.id === conditionType)?.hint}
+          {conditionType === 'CANDLE_BREAKOUT'
+            ? side === 'BUY'
+              ? `Wait in background until live price breaks above previous ${timeframeDetails[timeframe]?.shortLabel || timeframe} candle High`
+              : `Wait in background until live price breaks below previous ${timeframeDetails[timeframe]?.shortLabel || timeframe} candle Low`
+            : conditionType === 'SUPERTREND_BULLISH'
+              ? `Wait in background for ${timeframeDetails[timeframe]?.shortLabel || timeframe} Supertrend (10,3) Bullish breakout`
+              : conditionType === 'SUPERTREND_BEARISH'
+                ? `Wait in background for ${timeframeDetails[timeframe]?.shortLabel || timeframe} Supertrend (10,3) Bearish breakout`
+                : conditionType.startsWith('MA_CROSS_')
+                  ? `Wait in background for ${timeframeDetails[timeframe]?.shortLabel || timeframe} ${CONDITION_META.find(c => c.id === conditionType)?.label} ${side === 'BUY' ? 'bullish (BUY)' : 'bearish (SELL)'} crossover`
+                  : CONDITION_META.find(c => c.id === conditionType)?.hint}
         </small>
 
         {(conditionType === 'LIMIT' || conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && (
@@ -904,7 +961,15 @@ export default function AutoTradeBuilder({
             <li>
               <span>Entry Rule</span>
               <strong>
-                {conditionType}
+                {conditionType === 'CANDLE_BREAKOUT'
+                  ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} ${side === 'BUY' ? 'HIGH' : 'LOW'} BREAKOUT`
+                  : conditionType === 'SUPERTREND_BULLISH'
+                    ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} SUPERTREND BULLISH BREAKOUT`
+                    : conditionType === 'SUPERTREND_BEARISH'
+                      ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} SUPERTREND BEARISH BREAKOUT`
+                      : conditionType.startsWith('MA_CROSS_')
+                        ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} ${CONDITION_META.find(c => c.id === conditionType)?.label}`
+                        : conditionType}
                 {(conditionType === 'LIMIT' || conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && threshold ? ` @ ₹${threshold}` : ''}
               </strong>
             </li>

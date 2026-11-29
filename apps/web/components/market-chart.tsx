@@ -27,6 +27,7 @@ export default function MarketChart({
   height?: number;
 }) {
   const [interval, setIntervalState] = useState<string>(initialInterval);
+  const [chartSource, setChartSource] = useState<'tradingview' | 'zerodha'>('tradingview');
   const [data, setData] = useState<MarketChartResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -38,6 +39,7 @@ export default function MarketChart({
         market,
         symbol,
         interval,
+        feed: chartSource,
       });
       if (expiry) qs.set('expiry', expiry);
       if (strike) qs.set('strike', String(strike));
@@ -46,11 +48,12 @@ export default function MarketChart({
       setData(res);
       setError('');
     } catch (e) {
+      setData(null);
       setError(e instanceof Error ? e.message : 'Unable to load chart');
     } finally {
       setLoading(false);
     }
-  }, [market, symbol, interval, expiry, strike, optionType]);
+  }, [market, symbol, interval, chartSource, expiry, strike, optionType]);
 
   useEffect(() => {
     setLoading(true);
@@ -60,7 +63,7 @@ export default function MarketChart({
   }, [loadChart]);
 
   useEffect(() => {
-    if (!containerRef.current || !data || !data.bars.length) return;
+    if (error || !containerRef.current || !data || !data.bars.length) return;
     const chart = createChart(containerRef.current, {
       autoSize: true,
       height,
@@ -134,7 +137,7 @@ export default function MarketChart({
 
     chart.timeScale().fitContent();
     return () => chart.remove();
-  }, [data, height]);
+  }, [data, height, error]);
 
   const tradeParams = new URLSearchParams({ market, symbol });
   if (expiry) tradeParams.set('expiry', expiry);
@@ -189,12 +192,35 @@ export default function MarketChart({
               onClick={() => setIntervalState(tf)}
               title={timeframeDetails[tf]?.description || `${tf} candles`}
             >
-              {tf}
+              {timeframeDetails[tf]?.shortLabel || tf}
             </button>
           ))}
         </div>
 
         <div className="mm-chart-meta">
+          <div className="mm-feed-switch" role="group" aria-label="Chart source">
+            <button
+              type="button"
+              className={`mm-feed-btn ${chartSource === 'tradingview' ? 'active' : ''}`}
+              onClick={() => {
+                setError('');
+                setChartSource('tradingview');
+              }}
+            >
+              TradingView
+            </button>
+            <button
+              type="button"
+              className={`mm-feed-btn ${chartSource === 'zerodha' ? 'active zerodha' : ''}`}
+              onClick={() => {
+                setError('');
+                setData(null);
+                setChartSource('zerodha');
+              }}
+            >
+              Zerodha Live
+            </button>
+          </div>
           {data?.lot_size ? <span>Lot: {data.lot_size}</span> : null}
           {data?.supertrend_value ? <span>ST: ₹{data.supertrend_value}</span> : null}
           <button
@@ -215,7 +241,26 @@ export default function MarketChart({
       </div>
 
       {error ? (
-        <div className="error">{error}</div>
+        <div className="mm-chart-error-box" style={{ height }}>
+          <p>{error}</p>
+          {chartSource === 'zerodha' && (
+            <div className="mm-chart-error-actions">
+              <Link href="/dashboard/zerodha" className="button primary tiny">
+                Connect Zerodha <ArrowUpRight size={14} />
+              </Link>
+              <button
+                type="button"
+                className="mm-tf-btn"
+                onClick={() => {
+                  setError('');
+                  setChartSource('tradingview');
+                }}
+              >
+                Switch to TradingView
+              </button>
+            </div>
+          )}
+        </div>
       ) : (
         <div className="mm-chart-canvas" ref={containerRef} style={{ height }} />
       )}

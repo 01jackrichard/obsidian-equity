@@ -14,7 +14,7 @@ from .nifty50 import (
     fetch_universe_quotes,
 )
 
-EquityUniverse = Literal['nifty50', 'all_fo']
+EquityUniverse = Literal['nifty50', 'all_fo', 'nifty500']
 
 router = APIRouter(prefix='/api/scanners', tags=['Scanners'])
 

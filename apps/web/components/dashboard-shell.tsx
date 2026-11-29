@@ -18,6 +18,7 @@ const iconMap: Record<string, React.ComponentType<{size?: number; className?: st
   trade: Layers,
   'nifty50-auto-trade': TrendingUp,
   'fo-auto-trade': BarChart3,
+  'nifty500-auto-trade': Layers,
   sessions: Activity,
   zerodha: Link2,
   'master-dashboard': BarChart3,

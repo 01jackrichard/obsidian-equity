@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 
 from .fo_universe import FO_218_CONSTITUENTS
+from .nifty500_universe import NIFTY_500_CONSTITUENTS
 from .indicators import supertrend
 from .schemas import Candle
 
@@ -97,6 +98,19 @@ UNIVERSES = {
         'symbols': {item['symbol'] for item in FO_218_CONSTITUENTS},
         'record_kind': 'equity_all_fo_watchlist',
         'chartink_screener_url': 'https://chartink.com/screener/all-f-o-1',
+    },
+    'nifty500': {
+        'label': 'Nifty 500',
+        'constituents': [
+            {
+                **item,
+                'lot_size': FO_218_LOTS.get(item['symbol']),
+            }
+            for item in NIFTY_500_CONSTITUENTS
+        ],
+        'symbols': {item['symbol'] for item in NIFTY_500_CONSTITUENTS},
+        'record_kind': 'equity_nifty500_watchlist',
+        'chartink_screener_url': 'https://chartink.com/screener/nifty-500-stocks',
     },
 }
 

@@ -1057,14 +1057,22 @@ def _build_option_chain_payload(
 def get_market_chart(
     market: Literal['equity', 'index-futures', 'index-options', 'commodities', 'currency'] = Query(...),
     symbol: str = Query(..., min_length=1, max_length=40),
-    interval: str = Query(default='5m'),
+    interval: Literal[
+        '1m', '2m', '3m', '4m', '5m', '15m', '30m',
+        '1h', '2h', '3h', '4h',
+        '1d', '1w',
+        '1mo', '3mo', '4mo', '6mo', '12mo'
+    ] = Query(default='5m'),
     expiry: str | None = Query(default=None),
     strike: float | None = Query(default=None),
     option_type: Literal['CE', 'PE'] | None = Query(default=None),
+    feed: Literal['auto', 'tradingview', 'zerodha'] = Query(default='auto'),
     user=Depends(current_user),
     db=Depends(get_db),
 ):
     adapter, _ = get_active_kite_adapter(db, user.id)
+    if feed == 'zerodha' and adapter is None:
+        raise HTTPException(400, 'Zerodha Kite is not connected. Connect your Zerodha account to view the live Zerodha chart.')
     snap = get_live_market_snapshot(
         market=market,
         symbol=symbol,
@@ -1072,7 +1080,8 @@ def get_market_chart(
         expiry=expiry,
         strike=strike,
         option_type=option_type,
-        kite_adapter=adapter,
+        kite_adapter=None if feed == 'tradingview' else adapter,
+        require_broker_feed=(feed == 'zerodha'),
     )
     if not snap['feed_ok']:
         raise HTTPException(503, f'Market data temporarily unavailable for {symbol}')

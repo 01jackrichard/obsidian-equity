@@ -27,6 +27,7 @@ import {
 import { api } from '@/lib/api';
 import {
   allFoStocks,
+  nifty500Stocks,
   nifty50Stocks,
   type EquityUniverse,
   type Nifty50ScreenerResponse,
@@ -94,6 +95,18 @@ const UNIVERSE_META: Record<
     chartinkUrl: 'https://chartink.com/screener/all-f-o-1',
     fileSlug: 'all-fo-218-stocks',
     seed: allFoStocks,
+  },
+  nifty500: {
+    label: 'Nifty 500',
+    shortBadge: `NIFTY 500 · ${nifty500Stocks.length} STOCKS`,
+    count: nifty500Stocks.length,
+    chartinkUrl: 'https://chartink.com/screener/nifty-500-stocks',
+    fileSlug: 'nifty-500-stocks',
+    seed: nifty500Stocks.map((s, i) => ({
+      sr: i + 1,
+      ...s,
+      chartink_url: `https://chartink.com/stocks/${s.symbol.toLowerCase()}.html`,
+    })),
   },
 };
 
@@ -192,7 +205,7 @@ export default function Nifty50Screener({
   // Read optional ?screener=all_fo | nifty50 on mount
   useEffect(() => {
     const param = new URLSearchParams(location.search).get('screener');
-    if (param === 'all_fo' || param === 'nifty50') {
+    if (param === 'all_fo' || param === 'nifty50' || param === 'nifty500') {
       setUniverse(param);
       setRows(buildInitialRows(param));
     }
@@ -502,6 +515,16 @@ export default function Nifty50Screener({
         >
           <span>All F&amp;O</span>
           <span className="ci-universe-count">218 stocks</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={universe === 'nifty500'}
+          className={`ci-universe-tab ${universe === 'nifty500' ? 'active' : ''}`}
+          onClick={() => selectUniverse('nifty500')}
+        >
+          <span>Nifty 500</span>
+          <span className="ci-universe-count">{nifty500Stocks.length} stocks</span>
         </button>
       </div>
 

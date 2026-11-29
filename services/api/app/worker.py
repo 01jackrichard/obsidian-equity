@@ -292,9 +292,46 @@ def _step_synthetic(db, s, cfg: StrategyInput, d: dict, clock: datetime):
     s.data = json.dumps(d)
 
 
-def _condition_triggered(cfg: StrategyInput, price: Decimal, st_direction: int | None) -> bool:
+MA_CROSS_PERIODS: dict[str, tuple[int, int]] = {
+    'MA_CROSS_9_26': (9, 26),
+    'MA_CROSS_10_31': (10, 31),
+    'MA_CROSS_10_50': (10, 50),
+    'MA_CROSS_20_50': (20, 50),
+    'MA_CROSS_50_100': (50, 100),
+    'MA_CROSS_100_200': (100, 200),
+}
+
+
+def _ma_cross_triggered(bars: list[dict] | None, fast: int, slow: int, side: str) -> bool:
+    if not bars or len(bars) < slow + 1:
+        return False
+    closes = [Decimal(str(b['close'])) for b in bars if b.get('close') is not None]
+    if len(closes) < slow + 1:
+        return False
+    prev_fast = sum(closes[-1 - fast:-1]) / fast
+    prev_slow = sum(closes[-1 - slow:-1]) / slow
+    curr_fast = sum(closes[-fast:]) / fast
+    curr_slow = sum(closes[-slow:]) / slow
+    if side == 'BUY':
+        return prev_fast <= prev_slow and curr_fast > curr_slow
+    return prev_fast >= prev_slow and curr_fast < curr_slow
+
+
+def _condition_triggered(cfg: StrategyInput, price: Decimal, st_direction: int | None, bars: list[dict] | None = None) -> bool:
     if cfg.condition_type == 'IMMEDIATE':
         return True
+    if cfg.condition_type in MA_CROSS_PERIODS:
+        fast, slow = MA_CROSS_PERIODS[cfg.condition_type]
+        return _ma_cross_triggered(bars, fast, slow, cfg.side)
+    if cfg.condition_type == 'CANDLE_BREAKOUT':
+        if not bars or len(bars) < 2:
+            return False
+        prev_bar = bars[-2]
+        if cfg.side == 'BUY':
+            prev_high = prev_bar.get('high')
+            return prev_high is not None and price > Decimal(str(prev_high))
+        prev_low = prev_bar.get('low')
+        return prev_low is not None and price < Decimal(str(prev_low))
     if cfg.condition_type == 'SUPERTREND_BULLISH':
         return st_direction == 1
     if cfg.condition_type == 'SUPERTREND_BEARISH':
@@ -455,9 +492,7 @@ def _execute_kite_market_order(
         cfg.market in {'index-options'}
         or cfg.contract_type in {'call', 'put'}
         or bool(cfg.option_type)
-        or tradingsymbol.endswith(('CE', 'PE'))
-        or 'CE' in tradingsymbol
-        or 'PE' in tradingsymbol
+        or (cfg.exchange in {'NFO', 'BFO', 'MCX'} and tradingsymbol.endswith(('CE', 'PE')))
     )
 
     order_id = existing_order_id
@@ -716,7 +751,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
     active_entry = d.get('active_entry_order')
     has_active_entry = bool(active_entry and active_entry.get('order_id'))
 
-    if (s.state == 'ACTIVE' and not d.get('entry_cancelled') and d.get('entered', 0) == 0) or has_active_entry:
+    if s.state == 'ACTIVE' and not d.get('entry_cancelled') and (d.get('entered', 0) == 0 or has_active_entry):
         if not has_active_entry:
             if live_entry_denial(cfg, account):
                 d['entry_cancelled'] = True
@@ -739,7 +774,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     s.data = json.dumps(d)
                     return
 
-        should_enter = has_active_entry or _condition_triggered(cfg, price, snap.get('st_direction'))
+        should_enter = has_active_entry or _condition_triggered(cfg, price, snap.get('st_direction'), snap.get('bars'))
         if should_enter:
             if cfg.mode == 'live':
                 if not kite_adapter or not cfg.confirm_live:
@@ -823,9 +858,18 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                         },
                     )
                     alert(db, s, f'ENTRY_FILLED:{cfg.side}', {'symbol': resolved_tsym, 'price': str(execution), 'mode': cfg.mode})
-                    if cfg.mode == 'live' and kite_adapter:
-                        target_px = float(execution + cfg.target) if cfg.side == 'BUY' else float(execution - cfg.target)
-                        stop_px = float(execution - cfg.max_loss) if cfg.side == 'BUY' else float(execution + cfg.max_loss)
+                    if cfg.mode == 'live' and kite_adapter and filled > 0:
+                        tick = Decimal('0.05')
+                        target_move = ((cfg.target / Decimal(filled)) / tick).quantize(Decimal('1')) * tick
+                        loss_move = ((cfg.max_loss / Decimal(filled)) / tick).quantize(Decimal('1')) * tick
+                        target_move = max(tick, target_move)
+                        loss_move = max(tick, loss_move)
+                        if cfg.side == 'BUY':
+                            target_px = float(execution + target_move)
+                            stop_px = float(max(tick, execution - loss_move))
+                        else:
+                            target_px = float(max(tick, execution - target_move))
+                            stop_px = float(execution + loss_move)
                         gtt_id = place_safety_gtt(
                             kite_adapter=kite_adapter,
                             tradingsymbol=resolved_tsym,
@@ -1000,12 +1044,24 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         if s.state == 'EXITING':
             move(db, s, 'RECONCILING')
 
-        # Cancel any pending entry order if one remains
+        # Cancel any pending entry order if one remains and sync final filled qty
         if d.get('active_entry_order'):
             active_eo = d.pop('active_entry_order')
             if cfg.mode == 'live' and kite_adapter and active_eo.get('order_id'):
                 try:
-                    kite_adapter.cancel_order(variety='regular', order_id=active_eo['order_id'])
+                    kite_adapter.cancel_order(live_confirmed=True, variety='regular', order_id=active_eo['order_id'])
+                except Exception:
+                    pass
+                try:
+                    synced = _sync_broker_order(kite_adapter, str(active_eo['order_id']), price)
+                    synced_qty = int(synced.get('filled_quantity', 0) or 0)
+                    prior_qty = int(d.get('quantity', 0) or 0)
+                    if synced_qty > prior_qty:
+                        avg_px = synced.get('average_price') or price
+                        d['entered'] = synced_qty
+                        d['quantity'] = synced_qty
+                        d['entry_price'] = str(avg_px)
+                        d['entry_cost'] = str(avg_px * Decimal(synced_qty))
                 except Exception:
                     pass
 
@@ -1022,16 +1078,23 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     gtt_res, gen_oid = cancel_or_reconcile_safety_gtt(kite_adapter, int(d['gtt_trigger_id']))
                     record(db, s, 'notification', {'event': f'SAFETY_GTT_{gtt_res}', 'trigger_id': d['gtt_trigger_id'], 'generated_order_id': gen_oid})
                     d.pop('gtt_trigger_id', None)
-                    if gtt_res == 'TRIGGERED' and gen_oid:
-                        # Broker GTT has already triggered! Adopt generated order to prevent dual competing exit orders!
-                        if not d.get('active_exit_order'):
-                            d['active_exit_order'] = {
-                                'order_id': gen_oid,
-                                'tag': f"GTT-{gen_oid}",
-                                'filled_quantity': 0,
-                                'requested_quantity': open_qty,
-                                'placed_at': clock.isoformat(),
-                            }
+                    if gtt_res == 'TRIGGERED':
+                        if gen_oid:
+                            # Broker GTT has already triggered! Adopt generated order to prevent dual competing exit orders!
+                            if not d.get('active_exit_order'):
+                                d['active_exit_order'] = {
+                                    'order_id': gen_oid,
+                                    'tag': f"GTT-{gen_oid}",
+                                    'filled_quantity': 0,
+                                    'requested_quantity': open_qty,
+                                    'placed_at': clock.isoformat(),
+                                }
+                        else:
+                            move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
+                            d['protective_action'] = 'GTT_TRIGGERED_ORDER_ID_MISSING'
+                            alert(db, s, 'GTT_TRIGGERED_ORDER_ID_MISSING')
+                            s.data = json.dumps(d)
+                            return
                 active_xo = d.get('active_exit_order')
                 exit_tag = active_xo.get('tag') if active_xo else f"{s.id.replace('-', '')[:15]}X"
                 existing_xoid = active_xo.get('order_id') if active_xo else None
@@ -1394,7 +1457,7 @@ def run_once(recover=False):
                     continue
                 if s.state != 'RECONCILING':
                     move(db, s, 'RECONCILING')
-                d = json.loads(s.data)
+                d = json.loads(s.data or '{}')
                 d['entry_cancelled'] = True
                 d['protective_action'] = 'WORKER_RECOVERY'
                 s.data = json.dumps(d)

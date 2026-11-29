@@ -17,6 +17,7 @@ export const groups = [
       ['trade', 'Auto-Trade Builder'],
       ['nifty50-auto-trade', 'Auto trade NIFTY 50 Stocks'],
       ['fo-auto-trade', 'Auto trade All F&O Stocks'],
+      ['nifty500-auto-trade', 'Auto trade Nifty 500 stocks'],
       ['sessions', 'Trades & P&L'],
       ['zerodha', 'Zerodha Kite'],
     ],
@@ -44,6 +45,7 @@ export const titles: Record<string, string> = {
   strategies: 'Auto-Trade Builder',
   'nifty50-auto-trade': 'Auto trade NIFTY 50 Stocks',
   'fo-auto-trade': 'Auto trade All F&O Stocks',
+  'nifty500-auto-trade': 'Auto trade Nifty 500 stocks',
   sessions: 'Trades & P&L',
   'automation-sessions': 'Trades & P&L',
   'active-session-monitor': 'Trades & P&L',
@@ -109,6 +111,12 @@ export const sections: NavSection[] = [
     group: 'workspace',
   },
   {
+    label: 'Auto trade Nifty 500 stocks',
+    home: 'nifty500-auto-trade',
+    pages: ['nifty500-auto-trade'],
+    group: 'workspace',
+  },
+  {
     label: 'Trades & P&L',
     home: 'sessions',
     pages: [
@@ -164,6 +172,7 @@ export const shortTitles: Record<string, string> = {
   'create-strategy': 'Auto-Trade Builder',
   'nifty50-auto-trade': 'Auto trade NIFTY 50 Stocks',
   'fo-auto-trade': 'Auto trade All F&O Stocks',
+  'nifty500-auto-trade': 'Auto trade Nifty 500 stocks',
   sessions: 'Trades & P&L',
   zerodha: 'Zerodha Kite',
   broker: 'Zerodha Kite',

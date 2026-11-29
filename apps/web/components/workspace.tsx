@@ -475,6 +475,30 @@ export default function Workspace({ slug }: { slug: string }) {
     );
   }
 
+  // Route 2D: AUTO TRADE NIFTY 500 STOCKS
+  if (slug === 'nifty500-auto-trade') {
+    return (
+      <div className="mm-page-stack">
+        <section className="mm-card">
+          <div className="mm-card-head">
+            <div className="mm-card-head-titles">
+              <span className="mm-eyebrow">NIFTY 500 CONSTITUENTS · AUTOMATED EQUITY</span>
+              <h2>Auto trade Nifty 500 stocks</h2>
+              <p>
+                Monitor all 500+ Nifty 500 NSE stocks and launch automated equity trades directly
+                into the background execution engine.
+              </p>
+            </div>
+            <Link href={route('trade')} className="mm-link">
+              Open Auto-Trade Builder <ArrowUpRight size={14} />
+            </Link>
+          </div>
+          <Nifty50Screener initialUniverse="nifty500" />
+        </section>
+      </div>
+    );
+  }
+
   // Route 3: TRADES & P&L
   if (
     slug === 'sessions' ||

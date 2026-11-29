@@ -219,14 +219,14 @@ export const timeframeDetails: Record<string, TimeframeMeta> = {
   '3mo': { value: '3mo', category: 'Months', unitSuffix: 'mo', shortLabel: '3mo', fullLabel: '3 Months', description: 'mo = month: Quarterly macro cycle', seconds: 7776000 },
   '4mo': { value: '4mo', category: 'Months', unitSuffix: 'mo', shortLabel: '4mo', fullLabel: '4 Months', description: 'mo = month: Trimester cycle bars', seconds: 10368000 },
   '6mo': { value: '6mo', category: 'Months', unitSuffix: 'mo', shortLabel: '6mo', fullLabel: '6 Months', description: 'mo = month: Semi-annual structural bars', seconds: 15552000 },
-  '12mo': { value: '12mo', category: 'Months', unitSuffix: 'mo', shortLabel: '12mo', fullLabel: '12 Months', description: 'mo = month: Annual macro multi-year trend', seconds: 31536000 },
+  '12mo': { value: '12mo', category: 'Months', unitSuffix: 'mo', shortLabel: '1year', fullLabel: '1 Year', description: 'Annual macro multi-year trend', seconds: 31536000 },
 };
 
 export const timeframeCategories = [
   { key: 'Minutes', label: 'Minutes (m)', unit: 'm', description: 'm = minutes (1m, 2m, 3m, 4m, 5m, 15m, 30m)', items: ['1m', '2m', '3m', '4m', '5m', '15m', '30m'] },
   { key: 'Hours', label: 'Hours (h)', unit: 'h', description: 'h = hours (1h, 2h, 3h, 4h)', items: ['1h', '2h', '3h', '4h'] },
   { key: 'Days', label: 'Days / Weeks', unit: 'd/w', description: 'd = days, w = weeks', items: ['1d', '1w'] },
-  { key: 'Months', label: 'Months (mo)', unit: 'mo', description: 'mo = calendar months (1mo, 3mo, 4mo, 6mo, 12mo)', items: ['1mo', '3mo', '4mo', '6mo', '12mo'] }
+  { key: 'Months', label: 'Months (mo)', unit: 'mo', description: 'mo = calendar months (1mo, 3mo, 4mo, 6mo, 1year)', items: ['1mo', '3mo', '4mo', '6mo', '12mo'] }
 ] as const;
 
 export const timeframeLabel = (t: string) => {
@@ -319,9 +319,10 @@ export type ReplayResult = {
   configuration: Blueprint;
 };
 
-export type EquityUniverse = 'nifty50' | 'all_fo';
+export type EquityUniverse = 'nifty50' | 'all_fo' | 'nifty500';
 
 export { allFoStocks } from './fo-stocks';
+export { nifty500Stocks } from './nifty500-stocks';
 
 export type Nifty50StockRow = {
   sr: number;
