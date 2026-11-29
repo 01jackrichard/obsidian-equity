@@ -784,14 +784,15 @@ export default function AutoTradeBuilder({
               onChange={e => setConditionType(e.target.value as ConditionType)}
             >
               {CONDITION_META.map(c => {
-                const tfLabel = timeframeDetails[timeframe]?.shortLabel || timeframe;
                 const label =
                   c.id === 'CANDLE_BREAKOUT'
-                    ? `${tfLabel} ${side === 'BUY' ? 'High' : 'Low'} Breakout`
+                    ? side === 'BUY'
+                      ? 'High Breakout'
+                      : 'Low Breakout'
                     : c.id === 'SUPERTREND_BULLISH'
-                      ? `${tfLabel} Supertrend Bullish Breakout`
+                      ? 'Supertrend Bullish Breakout'
                       : c.id === 'SUPERTREND_BEARISH'
-                        ? `${tfLabel} Supertrend Bearish Breakout`
+                        ? 'Supertrend Bearish Breakout'
                         : c.label;
                 return (
                   <option key={c.id} value={c.id}>
