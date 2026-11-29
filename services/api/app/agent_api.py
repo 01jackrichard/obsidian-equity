@@ -33,11 +33,13 @@ class HeartbeatInput(Strict):
     metrics: Dict[str, Any] = Field(default_factory=dict)
 
 
-def _get_latest_lease_record(db) -> tuple[dict, bool]:
+def _get_latest_lease_record(db, user_id: Optional[str] = None) -> tuple[dict, bool]:
     """Retrieve the latest execution lease record and boolean whether it is currently active."""
+    query = select(Record).where(Record.kind == 'execution_lease')
+    if user_id:
+        query = query.where(Record.user_id == user_id)
     rec = db.scalar(
-        select(Record)
-        .where(Record.kind == 'execution_lease')
+        query
         .order_by(Record.created.desc())
         .limit(1)
     )
@@ -52,9 +54,9 @@ def _get_latest_lease_record(db) -> tuple[dict, bool]:
         return {}, False
 
 
-def _get_active_lease(db) -> dict:
+def _get_active_lease(db, user_id: Optional[str] = None) -> dict:
     """Retrieve the current active execution lease, if valid."""
-    data, is_active = _get_latest_lease_record(db)
+    data, is_active = _get_latest_lease_record(db, user_id=user_id)
     return data if is_active else {}
 
 
@@ -93,7 +95,7 @@ def _verify_agent_token(device_id: str, x_agent_token: Optional[str], db) -> tup
     for r in records:
         try:
             d = json.loads(r.payload)
-            if d.get('device_id') == device_id and d.get('token_hash') == token_hash:
+            if d.get('device_id') == device_id and secrets.compare_digest(str(d.get('token_hash', '')), token_hash):
                 if d.get('status') == 'REVOKED':
                     raise HTTPException(403, 'Device has been permanently revoked')
                 return d, r.user_id
@@ -204,7 +206,7 @@ def agent_heartbeat(
     db.merge(Heartbeat(id=f'agent-{body.device_id[:34]}', updated=now()))
     db.commit()
 
-    lease = _get_active_lease(db)
+    lease = _get_active_lease(db, user_id=user_id)
     is_active_owner = (lease.get('active_device_id') == body.device_id)
 
     return {
@@ -225,7 +227,7 @@ def _acquire_lease_lock(db) -> None:
 
 def _expire_lease_if_holder(db, user_id: str, device_id: str) -> None:
     """Immediately fence out a device's active lease when deactivated or revoked."""
-    latest_lease, is_active = _get_latest_lease_record(db)
+    latest_lease, is_active = _get_latest_lease_record(db, user_id=user_id)
     if is_active and latest_lease.get('active_device_id') == device_id:
         ts = now()
         lease_data = {
@@ -248,7 +250,7 @@ def acquire_lease(
     device, user_id = _verify_agent_token(device_id, x_agent_token, db)
     _acquire_lease_lock(db)
 
-    latest_lease, is_active = _get_latest_lease_record(db)
+    latest_lease, is_active = _get_latest_lease_record(db, user_id=user_id)
     current_owner = latest_lease.get('active_device_id') if is_active else None
 
     if device.get('status') not in {'ACTIVE', 'ONLINE'}:
@@ -318,7 +320,7 @@ def release_lease(
     device, user_id = _verify_agent_token(device_id, x_agent_token, db)
     _acquire_lease_lock(db)
 
-    current_lease = _get_active_lease(db)
+    current_lease = _get_active_lease(db, user_id=user_id)
     if current_lease.get('active_device_id') == device_id:
         # Expire lease immediately
         lease_data = {
@@ -338,7 +340,7 @@ def release_lease(
 def list_devices(user=Depends(current_user), db=Depends(get_db)):
     """Owner lists all registered execution devices and their real-time telemetry."""
     devices = _get_registered_devices(db, user.id)
-    lease = _get_active_lease(db)
+    lease = _get_active_lease(db, user_id=user.id)
     now_dt = datetime.now(timezone.utc)
 
     result = []
@@ -594,6 +596,8 @@ def activate_device(device_id: str, user=Depends(current_user), db=Depends(get_d
     devices = _get_registered_devices(db, user.id)
     if device_id not in devices:
         raise HTTPException(404, 'Device not found')
+    if devices[device_id].get('status') == 'REVOKED':
+        raise HTTPException(403, 'Revoked device cannot be activated')
 
     # Deactivate others, activate target, and immediately fence any prior lease holder
     for did, d in devices.items():

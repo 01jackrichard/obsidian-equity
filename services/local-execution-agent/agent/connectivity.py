@@ -1,6 +1,7 @@
 """Outbound authenticated HTTPS client for Railway Cloud Platform."""
 import logging
 from typing import Dict, Any, Optional
+from urllib.parse import urlsplit
 import httpx
 
 log = logging.getLogger('execution_agent.connectivity')
@@ -10,7 +11,13 @@ class CloudAgentClient:
     """Client for communicating with the central Railway FastAPI backend."""
 
     def __init__(self, api_origin: str, device_id: str, agent_token: Optional[str] = None):
-        self.api_origin = api_origin.rstrip('/')
+        cleaned = api_origin.rstrip('/')
+        parsed = urlsplit(cleaned)
+        if parsed.scheme not in {'http', 'https'} or not parsed.hostname:
+            raise ValueError('api_origin must be a valid HTTP(S) URL')
+        if parsed.hostname not in {'localhost', '127.0.0.1', '::1', 'testserver'} and parsed.scheme != 'https':
+            raise ValueError('Remote Cloud API origins must use HTTPS')
+        self.api_origin = cleaned
         self.device_id = device_id
         self.agent_token = agent_token
         self.timeout = 8.0
@@ -28,7 +35,7 @@ class CloudAgentClient:
         """Tests connectivity and health of the central cloud API."""
         url = f"{self.api_origin}/api/health"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
                 res = client.get(url)
                 if res.status_code == 200:
                     return True, "Cloud API is online and healthy"
@@ -47,7 +54,7 @@ class CloudAgentClient:
             'public_ip': public_ip,
             'os_info': os_info,
         }
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             res = client.post(url, json=payload)
             if res.status_code == 200:
                 data = res.json()
@@ -74,7 +81,7 @@ class CloudAgentClient:
             'broker_connected': broker_connected,
             'metrics': metrics or {},
         }
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             res = client.post(url, json=payload, headers=self._headers())
             if res.status_code == 200:
                 return res.json()
@@ -84,7 +91,7 @@ class CloudAgentClient:
         """Requests or renews the exclusive 30-second execution lease."""
         url = f"{self.api_origin}/api/agent/lease/acquire"
         payload = {'device_id': self.device_id}
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             res = client.post(url, json=payload, headers=self._headers())
             if res.status_code == 200:
                 return res.json()
@@ -95,7 +102,7 @@ class CloudAgentClient:
         url = f"{self.api_origin}/api/agent/lease/release"
         payload = {'device_id': self.device_id}
         try:
-            with httpx.Client(timeout=4.0) as client:
+            with httpx.Client(timeout=4.0, follow_redirects=False) as client:
                 res = client.post(url, json=payload, headers=self._headers())
                 if res.status_code == 200:
                     return res.json()

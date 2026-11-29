@@ -37,8 +37,9 @@ const MARKET_OPTIONS: { id: MarketKind; label: string; exchange: 'NSE' | 'NFO' |
 ];
 
 const LOT_SIZES: Record<string, number> = {
-  NIFTY: 75,
+  NIFTY: 65,
   BANKNIFTY: 30,
+  SENSEX: 20,
   CRUDEOILM: 10,
   NATURALGASM: 250,
   GOLDM: 10,
@@ -57,7 +58,8 @@ const LOT_SIZES: Record<string, number> = {
 type ConditionType =
   | 'IMMEDIATE'
   | 'LIMIT'
-  | 'CANDLE_BREAKOUT'
+  | 'HIGH_BREAKOUT'
+  | 'LOW_BREAKOUT'
   | 'PRICE_GTE'
   | 'PRICE_LTE'
   | 'SUPERTREND_BULLISH'
@@ -72,7 +74,8 @@ type ConditionType =
 const CONDITION_META: { id: ConditionType; label: string; hint: string }[] = [
   { id: 'IMMEDIATE', label: 'Immediate (Market)', hint: 'Worker executes immediately on next 2s cycle at live price' },
   { id: 'LIMIT', label: 'Limit', hint: 'Wait in background until live price reaches your limit price (≤ for BUY, ≥ for SELL)' },
-  { id: 'CANDLE_BREAKOUT', label: 'Candle High/Low Breakout', hint: 'Enter BUY on previous candle High breakout, or SELL on previous candle Low breakout across any selected timeframe' },
+  { id: 'HIGH_BREAKOUT', label: 'High Breakout', hint: 'Wait in background until live price breaks above previous candle High on selected timeframe' },
+  { id: 'LOW_BREAKOUT', label: 'Low Breakout', hint: 'Wait in background until live price breaks below previous candle Low on selected timeframe' },
   { id: 'PRICE_GTE', label: 'Price ≥ Target', hint: 'Wait in background until live price reaches or exceeds target price' },
   { id: 'PRICE_LTE', label: 'Price ≤ Target', hint: 'Wait in background until live price drops to or below threshold' },
   { id: 'SUPERTREND_BULLISH', label: 'Supertrend Bullish', hint: 'Wait for Supertrend (10,3) bullish regime on chosen candle timeframe' },
@@ -118,6 +121,7 @@ export default function AutoTradeBuilder({
   const [confirmLive, setConfirmLive] = useState(false);
 
   const [conditionType, setConditionType] = useState<ConditionType>('IMMEDIATE');
+  const [minVolume, setMinVolume] = useState('');
   const [timeframe, setTimeframe] = useState<string>('5m');
   const [threshold, setThreshold] = useState('');
 
@@ -133,6 +137,8 @@ export default function AutoTradeBuilder({
   const [liveSnapshot, setLiveSnapshot] = useState<MarketChartResponse | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
+  const [bulkSymbols, setBulkSymbols] = useState<string[]>([]);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState('');
   const [launchedInfo, setLaunchedInfo] = useState<{
     sessionId: string;
@@ -150,19 +156,45 @@ export default function AutoTradeBuilder({
     return Array.from(map.entries()).map(([sym, name]) => ({ symbol: sym, name }));
   }, []);
 
-  // Read URL params if navigated from Markets & Charts
+  // Read URL params if navigated from Markets & Charts or Auto Trade Stocks
   useEffect(() => {
     const qs = new URLSearchParams(location.search);
     const m = qs.get('market') as MarketKind | null;
     const s = qs.get('symbol') || qs.get('underlying');
+    const symsParam = qs.get('symbols');
+    const isBulk = qs.get('bulk') === '1';
     const exp = qs.get('expiry');
     const st = qs.get('strike');
     const ot = qs.get('option_type') as 'CE' | 'PE' | null;
 
+    if (symsParam || isBulk) {
+      let parsed: string[] = [];
+      if (symsParam) {
+        parsed = symsParam.split(',').map(v => v.trim().toUpperCase()).filter(Boolean);
+      } else {
+        try {
+          const raw = sessionStorage.getItem('mm_bulk_symbols');
+          if (raw) {
+            const arr = JSON.parse(raw);
+            if (Array.isArray(arr)) {
+              parsed = arr.map((v: unknown) => String(v).trim().toUpperCase()).filter(Boolean);
+            }
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+      if (parsed.length > 0) {
+        setBulkSymbols(Array.from(new Set(parsed)));
+        setMarket('equity');
+        setSymbol(parsed[0]);
+      }
+    }
+
     if (m && MARKET_OPTIONS.some(o => o.id === m)) {
       setMarket(m);
       if (m === 'index-futures' || m === 'index-options') {
-        setSymbol(s === 'BANKNIFTY' ? 'BANKNIFTY' : 'NIFTY');
+        setSymbol(s === 'BANKNIFTY' ? 'BANKNIFTY' : s === 'SENSEX' && m === 'index-futures' ? 'SENSEX' : 'NIFTY');
       } else if (m === 'commodities') {
         setSymbol(s && ['CRUDEOIL', 'NATURALGAS', 'GOLD', 'SILVER', 'COPPER', 'CRUDEOILM', 'NATURALGASM', 'GOLDM', 'SILVERM'].includes(s) ? s : 'CRUDEOILM');
         if (ot === 'CE' || ot === 'PE') {
@@ -280,12 +312,6 @@ export default function AutoTradeBuilder({
   const totalQty = market === 'equity' ? Math.max(1, equityQty) : Math.max(1, lots) * lotSize;
   const estPrice = liveSnapshot?.price || 0;
   const estNotional = estPrice * totalQty;
-  const liveVolume =
-    liveSnapshot?.volume && liveSnapshot.volume > 0
-      ? liveSnapshot.volume
-      : liveSnapshot?.bars?.length
-        ? liveSnapshot.bars[liveSnapshot.bars.length - 1]?.volume ?? null
-        : null;
 
   const isOption = market === 'index-options' || (market === 'commodities' && commDerivativeType === 'OPT');
   const contractType: 'equity' | 'future' | 'call' | 'put' =
@@ -322,6 +348,13 @@ export default function AutoTradeBuilder({
       tslNum = Number(trailingStopLoss);
       if (!Number.isFinite(tslNum) || tslNum <= 0) {
         setError('Trailing Stop Loss (₹) must be a positive number.');
+        return;
+      }
+    }
+    if (minVolume && minVolume.trim() !== '') {
+      const volNum = Number(minVolume);
+      if (!Number.isFinite(volNum) || volNum < 1) {
+        setError('Minimum Volume condition must be a positive integer.');
         return;
       }
     }
@@ -369,6 +402,7 @@ export default function AutoTradeBuilder({
       quantity: totalQty,
       timeframe,
       condition_type: conditionType === 'LIMIT' ? (side === 'BUY' ? 'PRICE_LTE' : 'PRICE_GTE') : conditionType,
+      ...(minVolume.trim() ? { min_volume: Math.floor(Number(minVolume)) } : {}),
       atr_period: 10,
       st_multiplier: '3',
       expiry: effectiveExpiry,
@@ -404,34 +438,105 @@ export default function AutoTradeBuilder({
     }
 
     setSubmitting(true);
+    setBulkProgress(null);
     try {
-      const strat = await api<Strategy>('/strategies', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      const sess = await api<{ id: string }>(`/strategies/${strat.id}/sessions`, {
-        method: 'POST',
-        headers: {
-          'Idempotency-Key': makeIdempotencyKey(),
-        },
-        body: JSON.stringify({}),
-      });
-      setLaunchedInfo({
-        sessionId: sess.id,
-        label: autoLabel,
-        mode,
-      });
-      setTradeName('');
-      onLaunched?.(sess.id);
+      const targetSymbols = market === 'equity' && bulkSymbols.length > 0 ? bulkSymbols : [cleanSymbol];
+      if (targetSymbols.length > 1) {
+        setBulkProgress({ done: 0, total: targetSymbols.length });
+        let okCount = 0;
+        let doneCount = 0;
+        let lastSessionId = '';
+        const failedSymbols: string[] = [];
+        const chunkSize = 8;
+        for (let i = 0; i < targetSymbols.length; i += chunkSize) {
+          const chunk = targetSymbols.slice(i, i + chunkSize);
+          const results = await Promise.allSettled(
+            chunk.map(async sym => {
+              const symLabel = (
+                tradeName.trim()
+                  ? `${tradeName.trim()} - ${sym}`
+                  : `${side} ${sym} (${mode === 'live' ? 'LIVE' : 'PAPER'})`
+              ).slice(0, 120);
+              const symPayload = {
+                ...payload,
+                name: symLabel,
+                symbol: sym,
+                tradingsymbol: sym,
+              };
+              const strat = await api<Strategy>('/strategies', {
+                method: 'POST',
+                body: JSON.stringify(symPayload),
+              });
+              const sess = await api<{ id: string }>(`/strategies/${strat.id}/sessions`, {
+                method: 'POST',
+                headers: { 'Idempotency-Key': makeIdempotencyKey() },
+                body: JSON.stringify({}),
+              });
+              return { sym, sessionId: sess.id };
+            })
+          );
+          for (let j = 0; j < results.length; j += 1) {
+            const res = results[j];
+            if (res.status === 'fulfilled') {
+              lastSessionId = res.value.sessionId;
+              okCount += 1;
+            } else {
+              failedSymbols.push(chunk[j]);
+            }
+          }
+          doneCount += chunk.length;
+          setBulkProgress({ done: doneCount, total: targetSymbols.length });
+        }
+        if (failedSymbols.length > 0 && okCount === 0) {
+          throw new Error(`Failed to launch batch trades for: ${failedSymbols.join(', ')}`);
+        }
+        if (failedSymbols.length > 0) {
+          setError(`Launched ${okCount}/${targetSymbols.length} stocks. Failed: ${failedSymbols.join(', ')}`);
+        }
+        setLaunchedInfo({
+          sessionId: lastSessionId,
+          label: `${okCount} / ${targetSymbols.length} Stocks`,
+          mode,
+        });
+        setTradeName('');
+        if (lastSessionId) onLaunched?.(lastSessionId);
+      } else {
+        const singleSym = targetSymbols[0];
+        const singlePayload =
+          singleSym !== cleanSymbol
+            ? { ...payload, symbol: singleSym, tradingsymbol: singleSym }
+            : payload;
+        const strat = await api<Strategy>('/strategies', {
+          method: 'POST',
+          body: JSON.stringify(singlePayload),
+        });
+        const sess = await api<{ id: string }>(`/strategies/${strat.id}/sessions`, {
+          method: 'POST',
+          headers: {
+            'Idempotency-Key': makeIdempotencyKey(),
+          },
+          body: JSON.stringify({}),
+        });
+        setLaunchedInfo({
+          sessionId: sess.id,
+          label: autoLabel,
+          mode,
+        });
+        setTradeName('');
+        onLaunched?.(sess.id);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to launch automated trade');
     } finally {
       setSubmitting(false);
+      setBulkProgress(null);
     }
   }
 
   const futuresExpiries =
-    summary?.index_futures.find(f => f.symbol === (symbol === 'BANKNIFTY' ? 'BANKNIFTY' : 'NIFTY'))?.expiries || [];
+    summary?.index_futures.find(
+      f => f.symbol === (symbol === 'BANKNIFTY' ? 'BANKNIFTY' : symbol === 'SENSEX' ? 'SENSEX' : 'NIFTY')
+    )?.expiries || [];
 
   return (
     <div className="mm-builder-grid">
@@ -496,28 +601,45 @@ export default function AutoTradeBuilder({
           />
 
           {market === 'equity' && (
-            <label>
-              <span>NSE Stock Symbol</span>
-              <input
-                list="mm-equity-symbols"
-                value={symbol}
-                onChange={e => setSymbol(e.target.value.toUpperCase())}
-                placeholder="e.g. RELIANCE, HDFCBANK, TCS"
-                required
-              />
-              <datalist id="mm-equity-symbols">
-                {equityUniverseList.map(item => (
-                  <option key={item.symbol} value={item.symbol}>{item.name}</option>
-                ))}
-              </datalist>
-            </label>
+            bulkSymbols.length > 1 ? (
+              <label>
+                <span>Selected NSE Stocks ({bulkSymbols.length})</span>
+                <input
+                  value={`Batch Mode · All ${bulkSymbols.length} Selected Stocks`}
+                  readOnly
+                  title="All selected stocks below will be traded at once with the shared settings"
+                />
+              </label>
+            ) : (
+              <label>
+                <span>NSE Stock Symbol</span>
+                <input
+                  list="mm-equity-symbols"
+                  value={symbol}
+                  onChange={e => setSymbol(e.target.value.toUpperCase())}
+                  placeholder="e.g. RELIANCE, HDFCBANK, TCS"
+                  required
+                />
+                <datalist id="mm-equity-symbols">
+                  {equityUniverseList.map(item => (
+                    <option key={item.symbol} value={item.symbol}>{item.name}</option>
+                  ))}
+                </datalist>
+              </label>
+            )
           )}
 
           {(market === 'index-futures' || market === 'index-options') && (
             <label>
               <span>Index</span>
               <select
-                value={symbol === 'BANKNIFTY' ? 'BANKNIFTY' : 'NIFTY'}
+                value={
+                  symbol === 'BANKNIFTY'
+                    ? 'BANKNIFTY'
+                    : symbol === 'SENSEX' && market === 'index-futures'
+                      ? 'SENSEX'
+                      : 'NIFTY'
+                }
                 onChange={e => {
                   setSymbol(e.target.value);
                   setStrike('');
@@ -526,6 +648,9 @@ export default function AutoTradeBuilder({
               >
                 <option value="NIFTY">NIFTY (Lot {LOT_SIZES.NIFTY})</option>
                 <option value="BANKNIFTY">BANKNIFTY (Lot {LOT_SIZES.BANKNIFTY})</option>
+                {market === 'index-futures' && (
+                  <option value="SENSEX">SENSEX (Lot {LOT_SIZES.SENSEX})</option>
+                )}
               </select>
             </label>
           )}
@@ -720,190 +845,242 @@ export default function AutoTradeBuilder({
           </div>
         )}
 
-        {/* 3. Single-Line Trade Controls: Direction, Quantity, Product, Entry, Timeframe, Target, SL, Trail, Duration, Label */}
-        <div className="mm-single-line-row">
-          <label className="mm-sl-dir">
-            <span>Direction</span>
-            <div className="mm-side-pills">
+        {market === 'equity' && bulkSymbols.length > 0 && (
+          <div className="mm-bulk-batch-box">
+            <div className="mm-bulk-batch-head">
+              <strong>Batch Auto-Trade: {bulkSymbols.length} {bulkSymbols.length === 1 ? 'Stock' : 'Stocks'} Selected</strong>
               <button
                 type="button"
-                className={side === 'BUY' ? 'active buy' : ''}
-                onClick={() => setSide('BUY')}
+                className="mm-tf-btn"
+                onClick={() => {
+                  setBulkSymbols([]);
+                  try {
+                    sessionStorage.removeItem('mm_bulk_symbols');
+                  } catch {
+                    // ignore
+                  }
+                }}
               >
-                <TrendingUp size={12} /> BUY
-              </button>
-              <button
-                type="button"
-                className={side === 'SELL' ? 'active sell' : ''}
-                onClick={() => setSide('SELL')}
-              >
-                <TrendingDown size={12} /> SELL
+                Clear Batch
               </button>
             </div>
-          </label>
+            <div className="mm-bulk-chips">
+              {bulkSymbols.slice(0, 24).map(sym => (
+                <span
+                  key={sym}
+                  className={`mm-bulk-chip ${symbol === sym ? 'active' : ''}`}
+                  onClick={() => setSymbol(sym)}
+                  title={`Click to preview ${sym} chart`}
+                >
+                  {sym}
+                  <button
+                    type="button"
+                    aria-label={`Remove ${sym}`}
+                    onClick={e => {
+                      e.stopPropagation();
+                      const next = bulkSymbols.filter(s => s !== sym);
+                      setBulkSymbols(next);
+                      if (next.length && symbol === sym) setSymbol(next[0]);
+                    }}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {bulkSymbols.length > 24 && (
+                <span className="mm-bulk-more">+{bulkSymbols.length - 24} more stocks</span>
+              )}
+            </div>
+          </div>
+        )}
 
-          {market === 'equity' ? (
-            <label className="mm-sl-qty">
-              <span>Qty</span>
-              <input
-                type="number"
-                min={1}
-                max={500000}
-                value={equityQty}
-                onChange={e => setEquityQty(Math.max(1, Number(e.target.value) || 1))}
-                required
-              />
+        {/* 3. Two-Line Trade Controls: Row 1 (Order & Entry) + Row 2 (Risk, Exit & Label) */}
+        <div className="mm-two-line-stack">
+          <div className="mm-single-line-row mm-row-entry">
+            <label className="mm-sl-dir">
+              <span>Direction</span>
+              <div className="mm-side-pills">
+                <button
+                  type="button"
+                  className={side === 'BUY' ? 'active buy' : ''}
+                  onClick={() => setSide('BUY')}
+                >
+                  <TrendingUp size={13} /> BUY
+                </button>
+                <button
+                  type="button"
+                  className={side === 'SELL' ? 'active sell' : ''}
+                  onClick={() => setSide('SELL')}
+                >
+                  <TrendingDown size={13} /> SELL
+                </button>
+              </div>
             </label>
-          ) : (
-            <label className="mm-sl-qty" title={`Lots (× ${lotSize} = ${totalQty} qty)`}>
-              <span>Lots</span>
-              <input
-                type="number"
-                min={1}
-                max={500}
-                value={lots}
-                onChange={e => setLots(Math.max(1, Number(e.target.value) || 1))}
-                required
-              />
+
+            {market === 'equity' ? (
+              <label className="mm-sl-qty">
+                <span>Qty</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={500000}
+                  value={equityQty}
+                  onChange={e => setEquityQty(Math.max(1, Number(e.target.value) || 1))}
+                  required
+                />
+              </label>
+            ) : (
+              <label className="mm-sl-qty" title={`Lots (× ${lotSize} = ${totalQty} qty)`}>
+                <span>Lots</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={lots}
+                  onChange={e => setLots(Math.max(1, Number(e.target.value) || 1))}
+                  required
+                />
+              </label>
+            )}
+
+            <label className="mm-sl-prod">
+              <span>Product</span>
+              <select value={product} onChange={e => setProduct(e.target.value as 'MIS' | 'NRML' | 'CNC')}>
+                <option value="MIS">MIS</option>
+                <option value="NRML">NRML</option>
+                {market === 'equity' && <option value="CNC">CNC</option>}
+              </select>
             </label>
-          )}
 
-          <label className="mm-sl-prod">
-            <span>Product</span>
-            <select value={product} onChange={e => setProduct(e.target.value as 'MIS' | 'NRML' | 'CNC')}>
-              <option value="MIS">MIS</option>
-              <option value="NRML">NRML</option>
-              {market === 'equity' && <option value="CNC">CNC</option>}
-            </select>
-          </label>
-
-          <label className="mm-sl-entry" title={CONDITION_META.find(c => c.id === conditionType)?.hint}>
-            <span>Entry Condition</span>
-            <select
-              value={conditionType}
-              onChange={e => setConditionType(e.target.value as ConditionType)}
-            >
-              {CONDITION_META.map(c => {
-                const label =
-                  c.id === 'CANDLE_BREAKOUT'
-                    ? side === 'BUY'
-                      ? 'High Breakout'
-                      : 'Low Breakout'
-                    : c.id === 'SUPERTREND_BULLISH'
+            <label className="mm-sl-entry" title={CONDITION_META.find(c => c.id === conditionType)?.hint}>
+              <span>Entry Condition</span>
+              <select
+                value={conditionType}
+                onChange={e => setConditionType(e.target.value as ConditionType)}
+              >
+                {CONDITION_META.map(c => {
+                  const label =
+                    c.id === 'SUPERTREND_BULLISH'
                       ? 'Supertrend Bullish Breakout'
                       : c.id === 'SUPERTREND_BEARISH'
                         ? 'Supertrend Bearish Breakout'
                         : c.label;
-                return (
-                  <option key={c.id} value={c.id}>
-                    {label}
-                  </option>
-                );
-              })}
-            </select>
-          </label>
+                  return (
+                    <option key={c.id} value={c.id}>
+                      {label}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
 
-          <label
-            className="mm-sl-vol"
-            title={liveVolume != null ? `Live Volume: ${liveVolume.toLocaleString('en-IN')}` : 'Live Volume unavailable'}
-          >
-            <span>Volume</span>
-            <input
-              type="text"
-              readOnly
-              value={liveVolume != null ? liveVolume.toLocaleString('en-IN') : '—'}
-              aria-label="Live Volume"
-            />
-          </label>
-
-          <label className="mm-sl-tf">
-            <span>Timeframe</span>
-            <select
-              value={timeframe}
-              onChange={e => setTimeframe(e.target.value)}
+            <label
+              className="mm-sl-vol"
+              title="Optional minimum volume condition — leave blank for any volume, or enter a value so the order only places when live volume ≥ this value"
             >
-              {timeframeCategories.map(cat => (
-                <optgroup key={cat.key} label={`${cat.label} — ${cat.description}`}>
-                  {cat.items.map(tf => {
-                    const meta = timeframeDetails[tf];
-                    return (
-                      <option key={tf} value={tf} title={meta.fullLabel}>
-                        {meta.shortLabel}
-                      </option>
-                    );
-                  })}
-                </optgroup>
-              ))}
-            </select>
-          </label>
+              <span>Volume (Opt.)</span>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                placeholder="Optional"
+                value={minVolume}
+                onChange={e => setMinVolume(e.target.value)}
+                aria-label="Minimum Volume Condition (Optional)"
+              />
+            </label>
 
-          <label className="mm-sl-num">
-            <span>Target (₹)</span>
-            <input
-              type="number"
-              step="10"
-              min="1"
-              value={targetProfit}
-              onChange={e => setTargetProfit(e.target.value)}
-              required
-            />
-          </label>
+            <label className="mm-sl-tf">
+              <span>Timeframe</span>
+              <select
+                value={timeframe}
+                onChange={e => setTimeframe(e.target.value)}
+              >
+                {timeframeCategories.map(cat => (
+                  <optgroup key={cat.key} label={`${cat.label} — ${cat.description}`}>
+                    {cat.items.map(tf => {
+                      const meta = timeframeDetails[tf];
+                      return (
+                        <option key={tf} value={tf} title={meta.fullLabel}>
+                          {meta.shortLabel}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+          </div>
 
-          <label className="mm-sl-num">
-            <span>SL (₹)</span>
-            <input
-              type="number"
-              step="10"
-              min="1"
-              value={maxLoss}
-              onChange={e => setMaxLoss(e.target.value)}
-              required
-            />
-          </label>
+          <div className="mm-single-line-row mm-row-risk">
+            <label className="mm-sl-num">
+              <span>Target (₹)</span>
+              <input
+                type="number"
+                step="any"
+                min="1"
+                value={targetProfit}
+                onChange={e => setTargetProfit(e.target.value)}
+                required
+              />
+            </label>
 
-          <label className="mm-sl-num">
-            <span>Trail (₹)</span>
-            <input
-              type="number"
-              step="10"
-              min="1"
-              placeholder="Opt."
-              value={trailingStopLoss}
-              onChange={e => setTrailingStopLoss(e.target.value)}
-            />
-          </label>
+            <label className="mm-sl-num">
+              <span>SL (₹)</span>
+              <input
+                type="number"
+                step="any"
+                min="1"
+                value={maxLoss}
+                onChange={e => setMaxLoss(e.target.value)}
+                required
+              />
+            </label>
 
-          <label className="mm-sl-dur">
-            <span>Duration</span>
-            <select
-              value={String(durationMinutes)}
-              onChange={e => setDurationMinutes(Number(e.target.value))}
-            >
-              <option value="30">30 Min</option>
-              <option value="60">1 Hr</option>
-              <option value="180">3 Hrs</option>
-              <option value="360">6 Hrs</option>
-              <option value="720">12 Hrs</option>
-              <option value="900">15 Hrs</option>
-            </select>
-          </label>
+            <label className="mm-sl-num">
+              <span>Trail (₹)</span>
+              <input
+                type="number"
+                step="any"
+                min="1"
+                placeholder="Opt."
+                value={trailingStopLoss}
+                onChange={e => setTrailingStopLoss(e.target.value)}
+              />
+            </label>
 
-          <label className="mm-sl-label">
-            <span>Session Label</span>
-            <input
-              value={tradeName}
-              onChange={e => setTradeName(e.target.value)}
-              placeholder="Label"
-            />
-          </label>
+            <label className="mm-sl-dur">
+              <span>Duration</span>
+              <select
+                value={String(durationMinutes)}
+                onChange={e => setDurationMinutes(Number(e.target.value))}
+              >
+                <option value="30">30 Min</option>
+                <option value="60">1 Hr</option>
+                <option value="180">3 Hrs</option>
+                <option value="360">6 Hrs</option>
+                <option value="720">12 Hrs</option>
+                <option value="900">15 Hrs</option>
+              </select>
+            </label>
+
+            <label className="mm-sl-label">
+              <span>Session Label</span>
+              <input
+                value={tradeName}
+                onChange={e => setTradeName(e.target.value)}
+                placeholder="e.g. Morning Breakout"
+              />
+            </label>
+          </div>
         </div>
 
         <small className="mm-field-hint">
-          {conditionType === 'CANDLE_BREAKOUT'
-            ? side === 'BUY'
-              ? `Wait in background until live price breaks above previous ${timeframeDetails[timeframe]?.shortLabel || timeframe} candle High`
-              : `Wait in background until live price breaks below previous ${timeframeDetails[timeframe]?.shortLabel || timeframe} candle Low`
-            : conditionType === 'SUPERTREND_BULLISH'
+          {conditionType === 'HIGH_BREAKOUT'
+            ? `Wait in background until live price breaks above previous ${timeframeDetails[timeframe]?.shortLabel || timeframe} candle High`
+            : conditionType === 'LOW_BREAKOUT'
+              ? `Wait in background until live price breaks below previous ${timeframeDetails[timeframe]?.shortLabel || timeframe} candle Low`
+              : conditionType === 'SUPERTREND_BULLISH'
               ? `Wait in background for ${timeframeDetails[timeframe]?.shortLabel || timeframe} Supertrend (10,3) Bullish breakout`
               : conditionType === 'SUPERTREND_BEARISH'
                 ? `Wait in background for ${timeframeDetails[timeframe]?.shortLabel || timeframe} Supertrend (10,3) Bearish breakout`
@@ -935,6 +1112,25 @@ export default function AutoTradeBuilder({
           </div>
         )}
 
+        {market === 'equity' && bulkSymbols.length > 1 && (
+          <div className="mm-submit-row" style={{ marginTop: 12, marginBottom: 12 }}>
+            <div className="mm-est-box">
+              <span>1-Click Batch Execution</span>
+              <strong>{side} {totalQty} qty × {bulkSymbols.length} stocks ({product})</strong>
+            </div>
+            <Button type="submit" disabled={submitting || (mode === 'live' && broker?.status !== 'connected')}>
+              <Play size={15} />
+              {submitting
+                ? bulkProgress
+                  ? `Trading ${bulkProgress.done} / ${bulkProgress.total} Stocks…`
+                  : 'Trading All Stocks…'
+                : mode === 'live'
+                  ? `Trade All ${bulkSymbols.length} Stocks LIVE`
+                  : `Trade All ${bulkSymbols.length} Stocks at Once`}
+            </Button>
+          </div>
+        )}
+
         <div className="mm-builder-chart-wide">
           <MarketChart
             market={market}
@@ -953,18 +1149,27 @@ export default function AutoTradeBuilder({
           <ul>
             <li>
               <span>Contract</span>
-              <strong>{liveSnapshot?.tradingsymbol || symbol.toUpperCase()} ({exchange})</strong>
+              <strong>
+                {market === 'equity' && bulkSymbols.length > 1
+                  ? `${bulkSymbols.length} Stocks (${bulkSymbols.slice(0, 3).join(', ')}${bulkSymbols.length > 3 ? ` +${bulkSymbols.length - 3}` : ''}) (NSE)`
+                  : `${liveSnapshot?.tradingsymbol || symbol.toUpperCase()} (${exchange})`}
+              </strong>
             </li>
             <li>
               <span>Order</span>
-              <strong>{side} {totalQty} qty ({product}) · {mode === 'live' ? 'ZERODHA REAL' : 'PAPER TEST'}</strong>
+              <strong>
+                {side} {totalQty} qty{market === 'equity' && bulkSymbols.length > 1 ? ` × ${bulkSymbols.length} stocks` : ''} ({product}) ·{' '}
+                {mode === 'live' ? 'ZERODHA REAL' : 'PAPER TEST'}
+              </strong>
             </li>
             <li>
               <span>Entry Rule</span>
               <strong>
-                {conditionType === 'CANDLE_BREAKOUT'
-                  ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} ${side === 'BUY' ? 'HIGH' : 'LOW'} BREAKOUT`
-                  : conditionType === 'SUPERTREND_BULLISH'
+                {conditionType === 'HIGH_BREAKOUT'
+                  ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} HIGH BREAKOUT`
+                  : conditionType === 'LOW_BREAKOUT'
+                    ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} LOW BREAKOUT`
+                    : conditionType === 'SUPERTREND_BULLISH'
                     ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} SUPERTREND BULLISH BREAKOUT`
                     : conditionType === 'SUPERTREND_BEARISH'
                       ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} SUPERTREND BEARISH BREAKOUT`
@@ -972,6 +1177,7 @@ export default function AutoTradeBuilder({
                         ? `${timeframeDetails[timeframe]?.shortLabel || timeframe} ${CONDITION_META.find(c => c.id === conditionType)?.label}`
                         : conditionType}
                 {(conditionType === 'LIMIT' || conditionType === 'PRICE_GTE' || conditionType === 'PRICE_LTE') && threshold ? ` @ ₹${threshold}` : ''}
+                {minVolume.trim() && Number(minVolume) > 0 ? ` · Vol ≥ ${Math.floor(Number(minVolume)).toLocaleString('en-IN')}` : ''}
               </strong>
             </li>
             <li>
@@ -1035,10 +1241,16 @@ export default function AutoTradeBuilder({
           <Button type="submit" disabled={submitting || (mode === 'live' && broker?.status !== 'connected')}>
             <Play size={15} />
             {submitting
-              ? 'Starting Auto-Trade…'
-              : mode === 'live'
-                ? 'Launch LIVE Auto-Trade on Zerodha'
-                : 'Launch Paper Auto-Trade in Background'}
+              ? bulkProgress
+                ? `Launching ${bulkProgress.done} / ${bulkProgress.total} Stocks…`
+                : 'Starting Auto-Trade…'
+              : market === 'equity' && bulkSymbols.length > 1
+                ? mode === 'live'
+                  ? `Launch LIVE Auto-Trade for ${bulkSymbols.length} Stocks`
+                  : `Launch Paper Auto-Trade for ${bulkSymbols.length} Stocks`
+                : mode === 'live'
+                  ? 'Launch LIVE Auto-Trade on Zerodha'
+                  : 'Launch Paper Auto-Trade in Background'}
           </Button>
         </div>
       </form>

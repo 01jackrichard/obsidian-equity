@@ -100,10 +100,13 @@ class HeartbeatWorker:
                     log.info("Cloud platform requested safe agent stop.")
                     self.on_stop_requested_callback()
                 
-                device_info = res.get('device', {})
-                self.is_active_device = bool(device_info.get('is_active', True))
-                if not self.is_active_device and self.on_standby_callback:
-                    log.warning("Cloud notified device is set to STANDBY / INACTIVE")
+                device_status = str(res.get('device_status') or 'ACTIVE').upper()
+                self.is_active_device = (device_status == 'ACTIVE')
+                if device_status == 'REVOKED' and self.on_stop_requested_callback:
+                    log.error("Cloud platform reports device is REVOKED. Stopping agent.")
+                    self.on_stop_requested_callback()
+                elif not self.is_active_device and self.on_standby_callback:
+                    log.warning(f"Cloud notified device status is {device_status}")
                     self.on_standby_callback()
 
             except Exception as e:

@@ -16,13 +16,6 @@ from .market_feed import get_kite_app_config, get_active_kite_adapter, router as
 @asynccontextmanager
 async def lifespan(app):
     settings.assert_safe()
-    try:
-        with SessionLocal.begin() as db:
-            existing = db.scalar(select(User).where(User.email == 'admin@obsidianequity.com'))
-            if not existing:
-                db.add(User(email='admin@obsidianequity.com', password=hasher.hash('ObsidianTrade2026!'), role='owner', verified=True))
-    except Exception:
-        pass
     yield
 app=FastAPI(title='Obsidian Equity', version='0.1.0', lifespan=lifespan)
 from fastapi.exceptions import RequestValidationError
@@ -30,24 +23,68 @@ from .security import BodyLimitMiddleware, validation_error, SECURITY_HEADERS
 app.add_middleware(BodyLimitMiddleware)
 app.add_exception_handler(RequestValidationError, validation_error)
 limits=OrderedDict()
+_redis_client = None
+_redis_checked = False
+
+
+def _get_redis_client():
+    global _redis_client, _redis_checked
+    if _redis_checked:
+        return _redis_client
+    _redis_checked = True
+    if not settings.redis_url:
+        return None
+    try:
+        import redis
+        client = redis.Redis.from_url(settings.redis_url, socket_connect_timeout=0.5, socket_timeout=0.5, decode_responses=True)
+        client.ping()
+        _redis_client = client
+    except Exception:
+        _redis_client = None
+    return _redis_client
+
+
+def _check_rate_limit(key: str, limit: int = 20, window: int = 60) -> tuple[bool, int]:
+    """Check rate limit using Redis when available, falling back to bounded in-memory OrderedDict."""
+    r = _get_redis_client()
+    if r is not None:
+        try:
+            rkey = f'hermes:rl:{key}'
+            count = r.incr(rkey)
+            if count == 1:
+                r.expire(rkey, window)
+            if count > limit:
+                return False, 429
+            return True, 200
+        except Exception:
+            pass
+
+    clock = time.monotonic()
+    if key not in limits:
+        if len(limits) >= 10000:
+            oldest = next(iter(limits))
+            if limits[oldest] and limits[oldest][-1] >= clock - window:
+                return False, 429
+            limits.popitem(last=False)
+        limits[key] = deque()
+    limits.move_to_end(key)
+    bucket = limits[key]
+    while bucket and bucket[0] < clock - window:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        return False, 429
+    bucket.append(clock)
+    return True, 200
+
+
 @app.middleware('http')
 async def security(request, call_next):
-    if request.url.path.startswith(('/api/auth/','/api/security/mfa')):
+    if request.url.path.startswith(('/api/auth/','/api/security/mfa','/api/agent/register')):
         key=request.client.host if request.client else 'unknown'
-        clock=time.monotonic()
-        if key not in limits:
-            if len(limits)>=10000:
-                oldest=next(iter(limits))
-                if limits[oldest] and limits[oldest][-1]>=clock-60:
-                    return Response('Rate limit capacity exceeded',429,headers=SECURITY_HEADERS)
-                limits.popitem(last=False)
-            limits[key]=deque()
-        limits.move_to_end(key)
-        bucket=limits[key]
-        while bucket and bucket[0]<clock-60: bucket.popleft()
-        if len(bucket)>=20: return Response('Rate limit exceeded',429,headers={**SECURITY_HEADERS,'Retry-After':'60'})
-        bucket.append(clock)
-        if request.method=='POST' and request.headers.get('origin')!=settings.public_origin:
+        allowed, _status = _check_rate_limit(key, limit=20, window=60)
+        if not allowed:
+            return Response('Rate limit exceeded',429,headers={**SECURITY_HEADERS,'Retry-After':'60'})
+        if request.method=='POST' and request.url.path.startswith(('/api/auth/','/api/security/mfa')) and request.headers.get('origin')!=settings.public_origin:
             return Response('Origin rejected',403,headers=SECURITY_HEADERS)
     result=await call_next(request)
     result.headers['X-Content-Type-Options']='nosniff'
@@ -395,11 +432,19 @@ def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer)
         'tag': tag,
     }
     
-    is_option = clean_symbol.endswith('CE') or clean_symbol.endswith('PE') or (body.exchange in {'NFO', 'BFO', 'MCX'} and ('CE' in clean_symbol or 'PE' in clean_symbol))
+    is_option = body.exchange in {'NFO', 'BFO', 'MCX'} and clean_symbol.endswith(('CE', 'PE'))
     
-    if body.order_type == 'LIMIT' and body.price:
+    if body.order_type == 'LIMIT':
+        if not body.price:
+            raise HTTPException(400, 'LIMIT order requires a positive limit price')
+        try:
+            limit_price = Decimal(str(body.price))
+        except Exception:
+            raise HTTPException(400, 'Invalid limit price format') from None
+        if limit_price <= 0:
+            raise HTTPException(400, 'LIMIT order price must be greater than zero')
         order_params['order_type'] = 'LIMIT'
-        order_params['price'] = str(body.price)
+        order_params['price'] = str(limit_price)
     elif is_option:
         tick = Decimal('0.05')
         ltp_val = None

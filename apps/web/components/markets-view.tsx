@@ -71,7 +71,7 @@ export default function MarketsView({
   const [customEquityInput, setCustomEquityInput] = useState('');
 
   // Index Futures state
-  const [futSymbol, setFutSymbol] = useState<'NIFTY' | 'BANKNIFTY'>('NIFTY');
+  const [futSymbol, setFutSymbol] = useState<'NIFTY' | 'BANKNIFTY' | 'SENSEX'>('NIFTY');
   const [futExpiry, setFutExpiry] = useState<string>('');
 
   // Index Options state
@@ -365,8 +365,9 @@ export default function MarketsView({
         <div className="mm-panel-stack">
           <div className="mm-cards-grid cols-2">
             {(summary?.index_futures || [
-              { symbol: 'NIFTY', name: 'Nifty 50 Index Futures', exchange: 'NFO', price: null, pct_change: null, lot_size: 75, tick_size: '0.05', signal: 'NEUTRAL', expiries: [], tradingsymbol: 'NIFTY FUT', source: '', feed_ok: false },
+              { symbol: 'NIFTY', name: 'Nifty 50 Index Futures', exchange: 'NFO', price: null, pct_change: null, lot_size: 65, tick_size: '0.05', signal: 'NEUTRAL', expiries: [], tradingsymbol: 'NIFTY FUT', source: '', feed_ok: false },
               { symbol: 'BANKNIFTY', name: 'Bank Nifty Index Futures', exchange: 'NFO', price: null, pct_change: null, lot_size: 30, tick_size: '0.05', signal: 'NEUTRAL', expiries: [], tradingsymbol: 'BANKNIFTY FUT', source: '', feed_ok: false },
+              { symbol: 'SENSEX', name: 'BSE Sensex Index Futures', exchange: 'BFO', price: null, pct_change: null, lot_size: 20, tick_size: '0.05', signal: 'NEUTRAL', expiries: [], tradingsymbol: 'SENSEX FUT', source: '', feed_ok: false },
             ]).map(fut => {
               const selected = futSymbol === fut.symbol;
               const up = (fut.pct_change ?? 0) >= 0;
@@ -375,7 +376,7 @@ export default function MarketsView({
                   key={fut.symbol}
                   className={`mm-instrument-card ${selected ? 'selected' : ''}`}
                   onClick={() => {
-                    setFutSymbol(fut.symbol as 'NIFTY' | 'BANKNIFTY');
+                    setFutSymbol(fut.symbol as 'NIFTY' | 'BANKNIFTY' | 'SENSEX');
                     if (fut.expiries?.[0]) setFutExpiry(fut.expiries[0]);
                   }}
                 >
@@ -416,10 +417,11 @@ export default function MarketsView({
               <span>Contract</span>
               <select
                 value={futSymbol}
-                onChange={e => setFutSymbol(e.target.value as 'NIFTY' | 'BANKNIFTY')}
+                onChange={e => setFutSymbol(e.target.value as 'NIFTY' | 'BANKNIFTY' | 'SENSEX')}
               >
-                <option value="NIFTY">NIFTY FUTURES (Lot 75)</option>
+                <option value="NIFTY">NIFTY FUTURES (Lot 65)</option>
                 <option value="BANKNIFTY">BANKNIFTY FUTURES (Lot 30)</option>
+                <option value="SENSEX">SENSEX FUTURES (Lot 20)</option>
               </select>
             </label>
             <label>

@@ -109,7 +109,8 @@ class StrategyInput(Strict):
         '1mo', '3mo', '4mo', '6mo', '12mo'
     ] = '5m'
     condition_type: Literal[
-        'PRICE_GTE', 'PRICE_LTE', 'IMMEDIATE', 'CANDLE_BREAKOUT', 'SUPERTREND_BULLISH', 'SUPERTREND_BEARISH',
+        'PRICE_GTE', 'PRICE_LTE', 'IMMEDIATE', 'CANDLE_BREAKOUT', 'HIGH_BREAKOUT', 'LOW_BREAKOUT',
+        'SUPERTREND_BULLISH', 'SUPERTREND_BEARISH',
         'MA_CROSS_9_26', 'MA_CROSS_10_31', 'MA_CROSS_10_50', 'MA_CROSS_20_50', 'MA_CROSS_50_100', 'MA_CROSS_100_200'
     ] = 'PRICE_GTE'
     atr_period: int = Field(default=10, ge=2, le=100)
@@ -117,6 +118,7 @@ class StrategyInput(Strict):
     expiry: str | None = Field(default=None, max_length=20)
     strike: Decimal | None = Field(default=None, gt=0, max_digits=16, decimal_places=4)
     option_type: Literal['CE', 'PE'] | None = None
+    min_volume: int | None = Field(default=None, ge=1)
     entry_rule: Rule | None = None
     candles: list[Candle] = Field(default_factory=list)
     start_at: datetime

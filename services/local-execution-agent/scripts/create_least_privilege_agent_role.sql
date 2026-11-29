@@ -6,10 +6,11 @@
 -- ==============================================================================
 
 -- 1. Create dedicated execution role with a strong unique password
+-- IMPORTANT: Replace 'REPLACE_WITH_STRONG_RANDOM_PASSWORD' before executing!
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'execution_agent') THEN
-        CREATE ROLE execution_agent WITH LOGIN PASSWORD 'AgentStrongSecurePassword2026!';
+        CREATE ROLE execution_agent WITH LOGIN PASSWORD 'REPLACE_WITH_STRONG_RANDOM_PASSWORD';
     END IF;
 END
 $$;

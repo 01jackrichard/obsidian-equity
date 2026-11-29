@@ -488,6 +488,27 @@ export default function Nifty50Screener({
   }, [rows]);
 
   const trackedCount = rows.filter(r => r.tracked).length;
+
+  function openBulkAutoTrade(symbolsToTrade: string[]) {
+    if (publicView) {
+      location.href = '/login';
+      return;
+    }
+    const clean = Array.from(new Set(symbolsToTrade.map(s => s.trim().toUpperCase()).filter(Boolean)));
+    if (!clean.length) return;
+    try {
+      sessionStorage.setItem('mm_bulk_symbols', JSON.stringify(clean));
+    } catch {
+      // ignore storage errors
+    }
+    const qs = new URLSearchParams({ market: 'equity', bulk: '1' });
+    if (clean.length <= 20) {
+      qs.set('symbols', clean.join(','));
+    } else {
+      qs.set('symbol', clean[0]);
+    }
+    location.href = `/dashboard/trade?${qs.toString()}`;
+  }
   const shownFrom = filteredAndSorted.length === 0 ? 0 : startIndex + 1;
   const shownTo = Math.min(startIndex + displayedRows.length, filteredAndSorted.length);
   const pageButtons = useMemo(() => buildPageList(safePage, totalPages), [safePage, totalPages]);
@@ -1082,41 +1103,38 @@ export default function Nifty50Screener({
           </button>
 
           {trackedCount > 0 && !publicView && (
-            <Button
+            <>
+              <button
+                type="button"
+                className="ci-action-btn clear"
+                disabled={bulkBusy}
+                onClick={() => handleAllAtOnce('clear_all')}
+              >
+                Clear ({trackedCount})
+              </button>
+              <button
+                type="button"
+                className="ci-action-btn primary"
+                disabled={bulkBusy}
+                onClick={() => openBulkAutoTrade(rows.filter(r => r.tracked).map(r => r.symbol))}
+              >
+                <span>Auto-Trade Selected ({trackedCount})</span>
+                <ArrowUpRight size={14} />
+              </button>
+            </>
+          )}
+
+          {!publicView && filteredAndSorted.length > 0 && (
+            <button
               type="button"
-              variant="ghost"
+              className="ci-action-btn secondary"
               disabled={bulkBusy}
-              onClick={() => handleAllAtOnce('clear_all')}
+              onClick={() => openBulkAutoTrade(filteredAndSorted.map(r => r.symbol))}
             >
-              Clear ({trackedCount})
-            </Button>
+              <span>Auto-Trade All ({filteredAndSorted.length})</span>
+              <ArrowUpRight size={14} />
+            </button>
           )}
-
-          {topMover && (
-            <Link
-              href={`/dashboard/strategy-lab?market=equity&underlying=${encodeURIComponent(topMover.symbol)}`}
-              className="ci-lab-bulk-link"
-            >
-              <Layers3 size={15} /> Open {topMover.symbol} in Lab
-            </Link>
-          )}
-
-          <button
-            type="button"
-            className="ci-btn-scan-all-refined"
-            disabled={bulkBusy}
-            onClick={() => handleAllAtOnce('scan_all')}
-            title="Scan and select all constituent stocks at once"
-          >
-            <Sparkles size={14} className={bulkBusy ? 'animate-spin' : ''} />
-            <span>
-              {bulkBusy
-                ? `Scanning All ${rows.length}…`
-                : publicView
-                  ? `Sign In to Scan All ${rows.length}`
-                  : `Scan & Select All ${rows.length} at Once`}
-            </span>
-          </button>
         </div>
       </div>
     </section>

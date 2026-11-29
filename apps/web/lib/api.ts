@@ -140,6 +140,13 @@ export type MarketChartResponse = {
   supertrend_value: string | null;
   sma20: string | null;
   source: string;
+  source_status?: 'ZERODHA' | 'PUBLIC REFERENCE' | 'MIXED / FALLBACK' | 'SYNTHETIC' | 'UNAVAILABLE';
+  quote_source?: string;
+  candles_source?: string;
+  is_synthetic?: boolean;
+  is_stale?: boolean;
+  last_bar_time?: string | null;
+  incremental?: boolean;
   kite_connected: boolean;
   feed_ok: boolean;
   fetched_at: string;

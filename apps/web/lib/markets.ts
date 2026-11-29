@@ -119,7 +119,8 @@ export const markets = [
     description: 'Build a research configuration around index futures.',
     instruments: [
       { id: 'NIFTY', name: 'Nifty', detail: 'Index futures' },
-      { id: 'BANKNIFTY', name: 'Bank Nifty', detail: 'Banking index futures' }
+      { id: 'BANKNIFTY', name: 'Bank Nifty', detail: 'Banking index futures' },
+      { id: 'SENSEX', name: 'Sensex', detail: 'BSE benchmark index futures' }
     ],
     types: ['future']
   },

@@ -7,7 +7,7 @@ from .domain import money
 
 CATALOG={
  'equity':{'label':'Equity','exchange':'NSE','underlyings':['RELIANCE','TCS','HDFCBANK','ICICIBANK','INFY','TATAMOTORS','SBIN','BHARTIARTL','ITC','LT','CUSTOM'],'types':['equity']},
- 'index-futures':{'label':'Index futures','exchange':'NFO','underlyings':['NIFTY','BANKNIFTY'],'types':['future']},
+ 'index-futures':{'label':'Index futures','exchange':'NFO','underlyings':['NIFTY','BANKNIFTY','SENSEX'],'types':['future']},
  'index-options':{'label':'Index options','exchange':'NFO','underlyings':['NIFTY','BANKNIFTY'],'types':['call','put']},
  'commodities':{'label':'Commodities','exchange':'MCX','underlyings':['CRUDEOILM','NATURALGASM','GOLDM','SILVERM','CRUDEOIL','NATURALGAS','GOLD','SILVER','COPPER'],'types':['future','call','put']},
  'currency':{'label':'Currency','exchange':'CDS','underlyings':['USDINR','EURINR','GBPINR','JPYINR'],'types':['future','call','put']}

@@ -317,17 +317,57 @@ def _ma_cross_triggered(bars: list[dict] | None, fast: int, slow: int, side: str
     return prev_fast >= prev_slow and curr_fast < curr_slow
 
 
-def _condition_triggered(cfg: StrategyInput, price: Decimal, st_direction: int | None, bars: list[dict] | None = None) -> bool:
+TIMEFRAME_SECONDS: dict[str, int] = {
+    '1m': 60, '2m': 120, '3m': 180, '4m': 240, '5m': 300, '15m': 900, '30m': 1800,
+    '1h': 3600, '2h': 7200, '3h': 10800, '4h': 14400,
+    '1d': 86400, '1w': 604800, '1mo': 2592000, '3mo': 7776000, '4mo': 10368000, '6mo': 15552000, '12mo': 31536000,
+}
+
+
+def _previous_closed_bar(bars: list[dict] | None, timeframe: str, clock: datetime | None = None) -> dict | None:
+    """Return the most recent closed candle on the given timeframe."""
+    if not bars:
+        return None
+    if clock is not None and bars[-1].get('time'):
+        try:
+            last_start = datetime.fromisoformat(str(bars[-1]['time']))
+            if last_start.tzinfo is None:
+                last_start = last_start.replace(tzinfo=clock.tzinfo)
+            tf_sec = TIMEFRAME_SECONDS.get(timeframe, 300)
+            if clock >= last_start + timedelta(seconds=tf_sec):
+                return bars[-1]
+        except Exception:
+            pass
+    if len(bars) < 2:
+        return None
+    return bars[-2]
+
+
+def _condition_triggered(
+    cfg: StrategyInput,
+    price: Decimal,
+    st_direction: int | None,
+    bars: list[dict] | None = None,
+    clock: datetime | None = None,
+    volume: int | None = None,
+) -> bool:
+    if cfg.min_volume is not None:
+        current_vol = volume if volume is not None and volume > 0 else (
+            int(bars[-1].get('volume') or 0) if bars and bars[-1].get('volume') is not None else 0
+        )
+        if current_vol < cfg.min_volume:
+            return False
     if cfg.condition_type == 'IMMEDIATE':
         return True
     if cfg.condition_type in MA_CROSS_PERIODS:
         fast, slow = MA_CROSS_PERIODS[cfg.condition_type]
         return _ma_cross_triggered(bars, fast, slow, cfg.side)
-    if cfg.condition_type == 'CANDLE_BREAKOUT':
-        if not bars or len(bars) < 2:
+    if cfg.condition_type in {'CANDLE_BREAKOUT', 'HIGH_BREAKOUT', 'LOW_BREAKOUT'}:
+        prev_bar = _previous_closed_bar(bars, cfg.timeframe, clock)
+        if not prev_bar:
             return False
-        prev_bar = bars[-2]
-        if cfg.side == 'BUY':
+        check_high = cfg.condition_type == 'HIGH_BREAKOUT' or (cfg.condition_type == 'CANDLE_BREAKOUT' and cfg.side == 'BUY')
+        if check_high:
             prev_high = prev_bar.get('high')
             return prev_high is not None and price > Decimal(str(prev_high))
         prev_low = prev_bar.get('low')
@@ -663,10 +703,15 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         s.data = json.dumps(d)
         return
 
-    # In live mode, verify source is strictly from Zerodha Kite
+    # In live mode, verify source is strictly from Zerodha Kite (never synthetic, fallback, or unverified)
     if cfg.mode == 'live':
         source = str(snap.get('source') or '')
-        if not source.startswith('ZERODHA_KITE'):
+        source_status = str(snap.get('source_status') or '')
+        if (
+            not source.startswith('ZERODHA_KITE')
+            or snap.get('is_synthetic')
+            or source_status in {'SYNTHETIC', 'UNAVAILABLE', 'PUBLIC REFERENCE', 'MIXED / FALLBACK'}
+        ):
             d['feed_warning'] = 'UNVERIFIED_PRICE_SOURCE_REJECTED'
             s.data = json.dumps(d)
             return
@@ -774,7 +819,9 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     s.data = json.dumps(d)
                     return
 
-        should_enter = has_active_entry or _condition_triggered(cfg, price, snap.get('st_direction'), snap.get('bars'))
+        should_enter = has_active_entry or _condition_triggered(
+            cfg, price, snap.get('st_direction'), snap.get('bars'), clock, snap.get('volume')
+        )
         if should_enter:
             if cfg.mode == 'live':
                 if not kite_adapter or not cfg.confirm_live:

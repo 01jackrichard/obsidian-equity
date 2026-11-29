@@ -1,4 +1,5 @@
 """Zerodha KiteTicker WebSocket feed with binary packet parsing and REST fallback."""
+import json
 import struct
 import time
 import logging
@@ -34,18 +35,29 @@ class KiteWebSocketFeed:
     def subscribe(self, tokens: List[int]) -> None:
         """Adds instrument tokens to subscription set."""
         with self._lock:
-            self._tokens.update(tokens)
+            for t in tokens:
+                try:
+                    self._tokens.add(int(t))
+                except (TypeError, ValueError):
+                    continue
 
     def unsubscribe(self, tokens: List[int]) -> None:
         """Removes instrument tokens from subscription set."""
         with self._lock:
             for t in tokens:
-                self._tokens.discard(t)
+                try:
+                    self._tokens.discard(int(t))
+                except (TypeError, ValueError):
+                    continue
 
     def get_ltp(self, token: int, max_age_seconds: float = 5.0) -> Optional[float]:
         """Returns the cached Last Traded Price if newer than max_age_seconds, otherwise None."""
+        try:
+            tok = int(token)
+        except (TypeError, ValueError):
+            return None
         with self._lock:
-            tick = self._ticks.get(token)
+            tick = self._ticks.get(tok)
             if not tick:
                 return None
             age = time.time() - tick.get('timestamp', 0)
@@ -55,8 +67,12 @@ class KiteWebSocketFeed:
 
     def get_tick(self, token: int) -> Optional[Dict[str, Any]]:
         """Returns full cached tick dictionary."""
+        try:
+            tok = int(token)
+        except (TypeError, ValueError):
+            return None
         with self._lock:
-            return self._ticks.get(token)
+            return self._ticks.get(tok)
 
     def start(self) -> None:
         """Starts WebSocket listener in a separate daemon thread."""
@@ -104,20 +120,25 @@ class KiteWebSocketFeed:
                     with self._lock:
                         tokens_to_sub = list(self._tokens)
                     if tokens_to_sub:
-                        await ws.send(f'{{"a": "subscribe", "v": {tokens_to_sub}}}')
-                        await ws.send(f'{{"a": "mode", "v": ["full", {tokens_to_sub}]}}')
+                        await ws.send(json.dumps({"a": "subscribe", "v": tokens_to_sub}))
+                        await ws.send(json.dumps({"a": "mode", "v": ["full", tokens_to_sub]}))
 
                     last_tokens_snapshot = set(tokens_to_sub)
 
                     while not self._stop_event.is_set():
-                        # Check for new tokens to subscribe
+                        # Check for added or removed tokens
                         with self._lock:
                             current_tokens = set(self._tokens)
                         new_tokens = current_tokens - last_tokens_snapshot
+                        removed_tokens = last_tokens_snapshot - current_tokens
                         if new_tokens:
                             sub_list = list(new_tokens)
-                            await ws.send(f'{{"a": "subscribe", "v": {sub_list}}}')
-                            await ws.send(f'{{"a": "mode", "v": ["full", {sub_list}]}}')
+                            await ws.send(json.dumps({"a": "subscribe", "v": sub_list}))
+                            await ws.send(json.dumps({"a": "mode", "v": ["full", sub_list]}))
+                        if removed_tokens:
+                            unsub_list = list(removed_tokens)
+                            await ws.send(json.dumps({"a": "unsubscribe", "v": unsub_list}))
+                        if new_tokens or removed_tokens:
                             last_tokens_snapshot = current_tokens
 
                         try:
@@ -154,6 +175,8 @@ class KiteWebSocketFeed:
                     break
                 packet_len = struct.unpack(">H", data[offset:offset+2])[0]
                 offset += 2
+                if offset + packet_len > len(data):
+                    break
                 packet_data = data[offset:offset+packet_len]
                 offset += packet_len
 

@@ -76,8 +76,9 @@ CURRENCY_SPECS = {
 }
 
 INDEX_SPECS = {
-    'NIFTY': {'name': 'Nifty 50', 'yahoo': '^NSEI', 'lot_size': 75, 'tick_size': '0.05', 'step': 50, 'chartink_url': 'https://chartink.com/stocks/nifty.html'},
+    'NIFTY': {'name': 'Nifty 50', 'yahoo': '^NSEI', 'lot_size': 65, 'tick_size': '0.05', 'step': 50, 'chartink_url': 'https://chartink.com/stocks/nifty.html'},
     'BANKNIFTY': {'name': 'Bank Nifty', 'yahoo': '^NSEBANK', 'lot_size': 30, 'tick_size': '0.05', 'step': 100, 'chartink_url': 'https://chartink.com/stocks/banknifty.html'},
+    'SENSEX': {'name': 'BSE Sensex', 'yahoo': '^BSESN', 'lot_size': 20, 'tick_size': '0.05', 'step': 100, 'chartink_url': 'https://chartink.com/stocks/sensex.html'},
 }
 
 YAHOO_INTERVAL_CONFIG = {
@@ -103,9 +104,9 @@ YAHOO_INTERVAL_CONFIG = {
 
 KITE_INTERVAL_MAP = {
     '1m': ('minute', 3),
-    '2m': ('2minute', 4),
+    '2m': ('minute', 4),
     '3m': ('3minute', 5),
-    '4m': ('4minute', 6),
+    '4m': ('minute', 6),
     '5m': ('5minute', 10),
     '15m': ('15minute', 20),
     '30m': ('30minute', 30),
@@ -334,6 +335,20 @@ def _compute_indicators(bars_raw: list[dict], atr_period: int = 10, st_multiplie
     return overlay, st_dir, st_val, sma20
 
 
+def _build_kite_instrument_index(rows: list[dict]) -> dict:
+    by_tsym: dict[str, dict] = {}
+    by_name_type: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        ts = r.get('tradingsymbol')
+        if ts:
+            by_tsym[ts] = r
+        nm = r.get('name') or ''
+        it = r.get('instrument_type') or ''
+        if nm and it:
+            by_name_type.setdefault((nm, it), []).append(r)
+    return {'rows': rows, 'by_tsym': by_tsym, 'by_name_type': by_name_type}
+
+
 def _load_kite_instruments(adapter: KiteAdapter, exchange: str) -> list[dict]:
     now_m = time.monotonic()
     with _FEED_LOCK:
@@ -342,9 +357,19 @@ def _load_kite_instruments(adapter: KiteAdapter, exchange: str) -> list[dict]:
             return cached['rows']
     raw = adapter.instruments(exchange)
     rows = list(csv.DictReader(io.StringIO(raw)))
+    indexed = _build_kite_instrument_index(rows)
     with _FEED_LOCK:
-        _INSTRUMENTS_CACHE[exchange] = {'ts': time.monotonic(), 'rows': rows}
+        _INSTRUMENTS_CACHE[exchange] = {'ts': time.monotonic(), **indexed}
     return rows
+
+
+def _get_kite_instrument_index(adapter: KiteAdapter, exchange: str) -> dict:
+    rows = _load_kite_instruments(adapter, exchange)
+    with _FEED_LOCK:
+        cached = _INSTRUMENTS_CACHE.get(exchange)
+        if cached and cached.get('rows') is rows and 'by_tsym' in cached:
+            return cached
+    return _build_kite_instrument_index(rows)
 
 
 def _kite_try_snapshot(
@@ -361,18 +386,18 @@ def _kite_try_snapshot(
     if adapter is None:
         return None
     try:
-        kite_rows = _load_kite_instruments(adapter, exchange)
+        idx = _get_kite_instrument_index(adapter, exchange)
+        by_tsym = idx.get('by_tsym') or {}
+        by_name_type = idx.get('by_name_type') or {}
+        today_iso = datetime.now(IST).date().isoformat()
         target_row = None
         sym_up = symbol.upper()
         if market == 'equity':
             lookup_sym = 'NIFTY 50' if sym_up in {'NIFTY', 'NIFTY 50'} else ('NIFTY BANK' if sym_up in {'BANKNIFTY', 'NIFTY BANK'} else sym_up)
-            for r in kite_rows:
-                if r.get('tradingsymbol') == lookup_sym:
-                    target_row = r
-                    break
+            target_row = by_tsym.get(lookup_sym)
         elif market == 'index-futures':
             futs = sorted(
-                [r for r in kite_rows if r.get('name') == sym_up and r.get('instrument_type') == 'FUT' and r.get('expiry', '') >= datetime.now(IST).date().isoformat()],
+                [r for r in by_name_type.get((sym_up, 'FUT'), []) if r.get('expiry', '') >= today_iso],
                 key=lambda r: r.get('expiry', ''),
             )
             if expiry:
@@ -381,21 +406,17 @@ def _kite_try_snapshot(
             elif futs:
                 target_row = futs[0]
         elif market == 'index-options' and (strike is None or not option_type):
-            nse_rows = _load_kite_instruments(adapter, 'NSE')
+            nse_idx = _get_kite_instrument_index(adapter, 'NSE')
             lookup_tsym = 'NIFTY 50' if sym_up in {'NIFTY', 'NIFTY 50'} else ('NIFTY BANK' if sym_up in {'BANKNIFTY', 'NIFTY BANK'} else sym_up)
-            for r in nse_rows:
-                if r.get('tradingsymbol') == lookup_tsym:
-                    target_row = r
-                    exchange = 'NSE'
-                    break
+            target_row = (nse_idx.get('by_tsym') or {}).get(lookup_tsym)
+            if target_row:
+                exchange = 'NSE'
         elif market == 'index-options' and option_type in {'CE', 'PE'} and strike is not None:
             opts = sorted(
                 [
-                    r for r in kite_rows
-                    if r.get('name') == sym_up
-                    and r.get('instrument_type') == option_type
-                    and abs(float(r.get('strike') or 0) - float(strike)) < 0.01
-                    and r.get('expiry', '') >= datetime.now(IST).date().isoformat()
+                    r for r in by_name_type.get((sym_up, option_type), [])
+                    if abs(float(r.get('strike') or 0) - float(strike)) < 0.01
+                    and r.get('expiry', '') >= today_iso
                 ],
                 key=lambda r: r.get('expiry', ''),
             )
@@ -408,11 +429,9 @@ def _kite_try_snapshot(
             if option_type in {'CE', 'PE'} and strike is not None:
                 opts = sorted(
                     [
-                        r for r in kite_rows
-                        if r.get('name') == sym_up
-                        and r.get('instrument_type') == option_type
-                        and abs(float(r.get('strike') or 0) - float(strike)) < 0.01
-                        and r.get('expiry', '') >= datetime.now(IST).date().isoformat()
+                        r for r in by_name_type.get((sym_up, option_type), [])
+                        if abs(float(r.get('strike') or 0) - float(strike)) < 0.01
+                        and r.get('expiry', '') >= today_iso
                     ],
                     key=lambda r: r.get('expiry', ''),
                 )
@@ -423,7 +442,7 @@ def _kite_try_snapshot(
                     target_row = opts[0]
             else:
                 futs = sorted(
-                    [r for r in kite_rows if r.get('name') == sym_up and r.get('instrument_type') == 'FUT' and r.get('expiry', '') >= datetime.now(IST).date().isoformat()],
+                    [r for r in by_name_type.get((sym_up, 'FUT'), []) if r.get('expiry', '') >= today_iso],
                     key=lambda r: r.get('expiry', ''),
                 )
                 if expiry:
@@ -443,12 +462,17 @@ def _kite_try_snapshot(
 
         # WebSocket-first check with automatic REST fallback
         ws_feed = get_websocket_feed()
-        if ws_feed:
+        token_int: int | None = None
+        try:
+            token_int = int(token)
+        except (TypeError, ValueError):
+            token_int = None
+        if ws_feed and token_int is not None:
             try:
-                ws_feed.subscribe([token])
+                ws_feed.subscribe([token_int])
             except Exception:
                 pass
-        ws_ltp = ws_feed.get_ltp(token, max_age_seconds=5.0) if ws_feed else None
+        ws_ltp = ws_feed.get_ltp(token_int, max_age_seconds=5.0) if (ws_feed and token_int is not None) else None
 
         if ws_ltp is not None:
             ltp = Decimal(str(ws_ltp))
@@ -473,20 +497,37 @@ def _kite_try_snapshot(
 
         bars: list[dict] = []
         k_interval, lookback_days = KITE_INTERVAL_MAP.get(interval, ('5minute', 10))
+        agg_factor = {'2m': 2, '4m': 4, '2h': 2, '3h': 3, '4h': 4, '1w': 5, '1mo': 21, '3mo': 63, '4mo': 84, '6mo': 126, '12mo': 252}.get(interval, 1)
         try:
             now_ist = datetime.now(IST)
             start_ist = now_ist - timedelta(days=lookback_days)
             c_resp = adapter.candles(token, start_ist.strftime('%Y-%m-%d %H:%M:%S'), now_ist.strftime('%Y-%m-%d %H:%M:%S'), k_interval)
-            for row in (c_resp.get('candles') or [])[-160:]:
-                ts_raw, o, h, l, c, v = row[:6]
-                bars.append({
-                    'time': str(ts_raw),
-                    'open': float(o),
-                    'high': float(h),
-                    'low': float(l),
-                    'close': float(c),
-                    'volume': int(v or 0),
-                })
+            raw_bars = [
+                {
+                    'time': str(row[0]),
+                    'open': float(row[1]),
+                    'high': float(row[2]),
+                    'low': float(row[3]),
+                    'close': float(row[4]),
+                    'volume': int(row[5] or 0),
+                }
+                for row in (c_resp.get('candles') or [])
+            ]
+            if agg_factor > 1 and raw_bars:
+                grouped: list[dict] = []
+                for i in range(0, len(raw_bars), agg_factor):
+                    chunk = raw_bars[i:i + agg_factor]
+                    grouped.append({
+                        'time': chunk[0]['time'],
+                        'open': chunk[0]['open'],
+                        'high': max(b['high'] for b in chunk),
+                        'low': min(b['low'] for b in chunk),
+                        'close': chunk[-1]['close'],
+                        'volume': sum(b['volume'] for b in chunk),
+                    })
+                bars = grouped[-160:]
+            else:
+                bars = raw_bars[-160:]
         except Exception:
             bars = []
 
@@ -504,10 +545,75 @@ def _kite_try_snapshot(
             'oi': oi,
             'bars': bars,
             'source': source_tag,
+            'quote_source': 'ZERODHA_KITE_WS' if source_tag == 'ZERODHA_KITE_WS' else 'ZERODHA_KITE_REST',
+            'candles_source': 'ZERODHA_KITE_HISTORICAL' if bars else 'UNAVAILABLE',
             'kite_connected': True,
         }
     except Exception:
         return None
+
+
+def _infer_source_provenance(snap: dict) -> dict:
+    """Compute explicit, honest provenance fields without breaking legacy 'source' callers."""
+    src = str(snap.get('source') or '')
+    bars = snap.get('bars') or []
+    last_bar_time = bars[-1]['time'] if bars else None
+
+    if src == 'SYNTHETIC' or src.startswith('SYNTHETIC_'):
+        return {
+            'quote_source': snap.get('quote_source') or 'SYNTHETIC',
+            'candles_source': snap.get('candles_source') or 'SYNTHETIC',
+            'source_status': 'SYNTHETIC',
+            'is_synthetic': True,
+            'is_stale': True,
+            'last_bar_time': last_bar_time,
+        }
+    if src in {'NO_BROKER_FEED', 'FEED_UNAVAILABLE', ''}:
+        return {
+            'quote_source': 'UNAVAILABLE',
+            'candles_source': 'UNAVAILABLE',
+            'source_status': 'UNAVAILABLE',
+            'is_synthetic': False,
+            'is_stale': True,
+            'last_bar_time': last_bar_time,
+        }
+    if src == 'ZERODHA_QUOTE_YAHOO_CANDLES_FALLBACK':
+        return {
+            'quote_source': snap.get('quote_source') or 'ZERODHA_KITE_REST',
+            'candles_source': 'YAHOO_FINANCE',
+            'source_status': 'MIXED / FALLBACK',
+            'is_synthetic': False,
+            'is_stale': False,
+            'last_bar_time': last_bar_time,
+        }
+    if src in {'SPOT_DERIVED_OPTION_REF', 'COMMODITY_OPTION_BS_REF'}:
+        return {
+            'quote_source': 'SPOT_DERIVED_BS',
+            'candles_source': 'SPOT_DERIVED_BS',
+            'source_status': 'MIXED / FALLBACK',
+            'is_synthetic': False,
+            'is_stale': False,
+            'last_bar_time': last_bar_time,
+        }
+    if src.startswith('ZERODHA_KITE'):
+        q_src = snap.get('quote_source') or src
+        c_src = snap.get('candles_source') or ('ZERODHA_KITE_HISTORICAL' if bars else 'UNAVAILABLE')
+        return {
+            'quote_source': q_src,
+            'candles_source': c_src,
+            'source_status': 'ZERODHA' if c_src == 'ZERODHA_KITE_HISTORICAL' or not bars else 'MIXED / FALLBACK',
+            'is_synthetic': False,
+            'is_stale': False,
+            'last_bar_time': last_bar_time,
+        }
+    return {
+        'quote_source': snap.get('quote_source') or 'YAHOO_FINANCE',
+        'candles_source': snap.get('candles_source') or ('YAHOO_FINANCE' if bars else 'UNAVAILABLE'),
+        'source_status': 'PUBLIC REFERENCE',
+        'is_synthetic': False,
+        'is_stale': False,
+        'last_bar_time': last_bar_time,
+    }
 
 
 def get_live_market_snapshot(
@@ -532,24 +638,30 @@ def get_live_market_snapshot(
         'commodities': 'MCX',
         'currency': 'CDS',
     }
-    exchange = exchange_map.get(market, 'NSE')
+    exchange = 'BFO' if sym_up == 'SENSEX' and market in {'index-futures', 'index-options'} else exchange_map.get(market, 'NSE')
 
     # 1. Try connected Zerodha Kite first
     kite_data = _kite_try_snapshot(kite_adapter, exchange, sym_up, interval, market, expiry, strike, option_type)
     if kite_data and kite_data['price'] > 0:
         bars = kite_data['bars']
+        effective_source = kite_data['source']
+        candles_source = kite_data.get('candles_source', 'ZERODHA_KITE_HISTORICAL' if bars else 'UNAVAILABLE')
         # Fallback candles from Yahoo ONLY for paper/preview if Kite subscription doesn't include Historical API
         if len(bars) < 15 and not require_broker_feed:
             y_snap = _fetch_public_market_data(market, sym_up, interval, expiry, strike, option_type)
             if y_snap and y_snap.get('bars'):
                 bars = y_snap['bars']
+                candles_source = y_snap.get('candles_source', 'YAHOO_FINANCE')
+                effective_source = 'ZERODHA_QUOTE_YAHOO_CANDLES_FALLBACK'
         st_overlay, st_dir, st_val, sma20 = _compute_indicators(bars, atr_period, st_multiplier)
-        return {
+        payload = {
             **kite_data,
             'market': market,
             'symbol': sym_up,
             'interval': interval,
             'bars': bars,
+            'source': effective_source,
+            'candles_source': candles_source,
             'supertrend': st_overlay,
             'signal': 'BULLISH' if st_dir == 1 else ('BEARISH' if st_dir == -1 else 'NEUTRAL'),
             'st_direction': st_dir,
@@ -558,11 +670,12 @@ def get_live_market_snapshot(
             'feed_ok': True,
             'fetched_at': datetime.now(timezone.utc).isoformat(),
         }
+        return {**payload, **_infer_source_provenance(payload)}
 
     # Strict live execution safety: NEVER allow third-party Yahoo / Google prices to drive live orders
     if require_broker_feed:
         log.warning(f"Live trading requires direct broker feed for {sym_up} ({exchange}); third-party fallback rejected.")
-        return {
+        payload = {
             'market': market,
             'exchange': exchange,
             'symbol': sym_up,
@@ -588,11 +701,12 @@ def get_live_market_snapshot(
             'error': 'Live trading requires verified broker prices; public third-party fallback disabled for live mode',
             'fetched_at': datetime.now(timezone.utc).isoformat(),
         }
+        return {**payload, **_infer_source_provenance(payload)}
 
     # 2. Fallback to real public Yahoo Finance feeds
     public = _fetch_public_market_data(market, sym_up, interval, expiry, strike, option_type)
     if not public:
-        return {
+        payload = {
             'market': market,
             'exchange': exchange,
             'symbol': sym_up,
@@ -618,9 +732,10 @@ def get_live_market_snapshot(
             'feed_ok': False,
             'fetched_at': datetime.now(timezone.utc).isoformat(),
         }
+        return {**payload, **_infer_source_provenance(payload)}
 
     st_overlay, st_dir, st_val, sma20 = _compute_indicators(public['bars'], atr_period, st_multiplier)
-    return {
+    payload = {
         **public,
         'market': market,
         'exchange': exchange,
@@ -635,6 +750,7 @@ def get_live_market_snapshot(
         'feed_ok': True,
         'fetched_at': datetime.now(timezone.utc).isoformat(),
     }
+    return {**payload, **_infer_source_provenance(payload)}
 
 
 def _default_lot_size(market: str, sym: str) -> int:
@@ -792,6 +908,8 @@ def _fetch_public_market_data(
             return None
         y = fetch_yahoo_ohlcv(spec['yahoo'], interval)
         fx = fetch_yahoo_ohlcv('INR=X', '1d', ttl=60.0)
+        usdinr = Decimal(str(fx['price'])) if fx and fx.get('price') else Decimal('85.0')
+        is_synthetic = False
         if not y:
             base_ref = {
                 'CRUDEOILM': 6050.0,
@@ -806,8 +924,8 @@ def _fetch_public_market_data(
             }.get(symbol, 1000.0)
             y = _generate_synthetic_bars(base_ref, interval)
             conv = Decimal('1')
+            is_synthetic = True
         else:
-            usdinr = Decimal(str(fx['price'])) if fx and fx.get('price') else Decimal('85.0')
             conv = usdinr * spec['fx_factor']
         bars_inr = []
         for b in y['bars']:
@@ -880,7 +998,7 @@ def _fetch_public_market_data(
                 'expiry': exp,
                 'strike': target_strike,
                 'option_type': opt,
-                'source': 'COMMODITY_OPTION_BS_REF',
+                'source': 'SYNTHETIC_COMMODITY_OPTION_REF' if is_synthetic else 'COMMODITY_OPTION_BS_REF',
             }
 
         return {
@@ -895,7 +1013,7 @@ def _fetch_public_market_data(
             'lot_size': spec['lot_size'],
             'tick_size': spec['tick_size'],
             'expiry': exp,
-            'source': 'GLOBAL_MCX_EQUIV_LIVE',
+            'source': 'SYNTHETIC_COMMODITY_REF' if is_synthetic else 'GLOBAL_MCX_EQUIV_LIVE',
         }
 
     if market == 'currency':
@@ -1067,6 +1185,7 @@ def get_market_chart(
     strike: float | None = Query(default=None),
     option_type: Literal['CE', 'PE'] | None = Query(default=None),
     feed: Literal['auto', 'tradingview', 'zerodha'] = Query(default='auto'),
+    since: int | None = Query(default=None, ge=0),
     user=Depends(current_user),
     db=Depends(get_db),
 ):
@@ -1085,7 +1204,25 @@ def get_market_chart(
     )
     if not snap['feed_ok']:
         raise HTTPException(503, f'Market data temporarily unavailable for {symbol}')
-    return snap
+    if since is not None and snap.get('bars'):
+        filtered_bars = []
+        for b in snap['bars']:
+            try:
+                b_ts = int(b['ts']) if 'ts' in b else int(datetime.fromisoformat(str(b['time'])).timestamp())
+            except Exception:
+                b_ts = since
+            if b_ts >= since:
+                filtered_bars.append(b)
+        filtered_st = []
+        for pt in snap.get('supertrend') or []:
+            try:
+                p_ts = int(datetime.fromisoformat(str(pt['time'])).timestamp())
+            except Exception:
+                p_ts = since
+            if p_ts >= since:
+                filtered_st.append(pt)
+        return {**snap, 'bars': filtered_bars, 'supertrend': filtered_st, 'incremental': True}
+    return {**snap, 'incremental': False}
 
 
 @router.get('/option-chain')
@@ -1113,7 +1250,7 @@ def get_segments_summary(
         futures.append({
             'symbol': sym,
             'name': spec['name'],
-            'exchange': 'NFO',
+            'exchange': 'BFO' if sym == 'SENSEX' else 'NFO',
             'price': snap['price'],
             'pct_change': snap['pct_change'],
             'lot_size': snap['lot_size'],

@@ -140,26 +140,33 @@ class ExecutionManager:
         # 1. Start background heartbeat
         self.heartbeat.start()
 
-        # 2. Setup WebSocket feed if API credentials exist
-        if self.config.use_websocket and self.config.kite_api_key and self.config.kite_api_secret:
+        # 2. Setup WebSocket feed only if a real BrokerConnection access_token exists
+        if self.config.use_websocket and self.config.kite_api_key:
             try:
-                self.ws_feed = KiteWebSocketFeed(self.config.kite_api_key, self.config.kite_api_secret)
-                self.ws_feed.start()
-                try:
-                    from app.market_feed import set_websocket_feed
-                    set_websocket_feed(self.ws_feed)
-                    log.info("Registered KiteWebSocketFeed with app.market_feed")
-                except ImportError:
-                    pass
+                from app.db import SessionLocal, BrokerConnection
+                from app.brokers import decrypt
+                from sqlalchemy import select
+                access_token = None
+                with SessionLocal() as db:
+                    conn = db.scalar(select(BrokerConnection).limit(1))
+                    if conn and conn.encrypted_token:
+                        access_token = decrypt(conn.encrypted_token)
+                if access_token:
+                    self.ws_feed = KiteWebSocketFeed(self.config.kite_api_key, access_token)
+                    self.ws_feed.start()
+                    try:
+                        from app.market_feed import set_websocket_feed
+                        set_websocket_feed(self.ws_feed)
+                        log.info("Registered KiteWebSocketFeed with app.market_feed")
+                    except ImportError:
+                        pass
+                else:
+                    log.info("No active Kite access token found at startup; using REST market feed.")
             except Exception as e:
                 log.warning(f"Could not initialize WebSocket feed: {e}")
 
-        # 3. Setup GTT manager
-        if self.config.use_gtt_safety and self.config.kite_api_key and self.config.kite_api_secret:
-            try:
-                self.gtt_manager = GTTOrderManager(self.config.kite_api_key, self.config.kite_api_secret)
-            except Exception as e:
-                log.warning(f"Could not initialize GTT manager: {e}")
+        # 3. GTT safety is handled per-user via app.gtt_helper using the active KiteAdapter
+        self.gtt_manager = None
 
         # 4. Perform startup recovery / reconciliation
         self._run_startup_recovery()

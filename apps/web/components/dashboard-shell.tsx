@@ -16,9 +16,7 @@ const iconMap: Record<string, React.ComponentType<{size?: number; className?: st
   overview: LayoutDashboard,
   markets: ChartNoAxesCombined,
   trade: Layers,
-  'nifty50-auto-trade': TrendingUp,
-  'fo-auto-trade': BarChart3,
-  'nifty500-auto-trade': Layers,
+  'stock-auto-trade': TrendingUp,
   sessions: Activity,
   zerodha: Link2,
   'master-dashboard': BarChart3,
@@ -143,8 +141,9 @@ export default function DashboardShell({children}: {children: React.ReactNode}) 
           </button>
         </div>
 
-        {/* Top 4 Workspace items + Dedicated Zerodha */}
-        <div className="nav-caption">TRADING WORKSPACE</div>
+        <div className="sidebar-scroll-body">
+          {/* Top 4 Workspace items + Dedicated Zerodha */}
+          <div className="nav-caption">TRADING WORKSPACE</div>
         <nav aria-label="Trading workspace navigation" className="nav-group-top">
           {topSections.map(s => {
             const Icon = iconMap[s.home] || LayoutDashboard;
@@ -200,6 +199,7 @@ export default function DashboardShell({children}: {children: React.ReactNode}) 
               ? 'Paper & real-money execution ready.'
               : 'Real market data active. Connect Kite for live orders.'}
           </small>
+          </div>
         </div>
 
         <div className="sidebar-bottom">

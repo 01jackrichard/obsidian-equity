@@ -58,7 +58,7 @@ class BrokerReconciliationEngine:
                             adapter = self.kite_adapter_factory(s.user_id)
                         else:
                             try:
-                                adapter = get_active_kite_adapter(db, s.user_id)
+                                adapter, _ = get_active_kite_adapter(db, s.user_id)
                             except Exception:
                                 adapter = None
 
@@ -78,7 +78,11 @@ class BrokerReconciliationEngine:
 
                         for oid in order_ids:
                             try:
-                                order_status = adapter.get_order_status(str(oid))
+                                if hasattr(adapter, 'get_order_status'):
+                                    order_status = adapter.get_order_status(str(oid))
+                                else:
+                                    history = adapter.order_history(str(oid)) or []
+                                    order_status = history[-1] if isinstance(history, list) and history else (history if isinstance(history, dict) else {})
                                 report['reconciled_orders'] += 1
                                 session_detail['orders_checked'].append({
                                     'order_id': str(oid),

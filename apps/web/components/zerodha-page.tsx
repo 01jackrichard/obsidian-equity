@@ -71,10 +71,11 @@ export default function ZerodhaPage() {
   const [showEditCredentials, setShowEditCredentials] = useState(false);
 
   // Connected state tabs & data
-  const [operationalTab, setOperationalTab] = useState<'positions' | 'orders'>('positions');
+  const [operationalTab, setOperationalTab] = useState<'positions' | 'orders' | 'holdings'>('positions');
   const [fundsData, setFundsData] = useState<any>(null);
   const [positionsData, setPositionsData] = useState<any>(null);
   const [ordersData, setOrdersData] = useState<any[]>([]);
+  const [holdingsData, setHoldingsData] = useState<any[]>([]);
   const [resourceLoading, setResourceLoading] = useState(false);
   const [showConfigAccordion, setShowConfigAccordion] = useState(false);
 
@@ -109,14 +110,16 @@ export default function ZerodhaPage() {
     if (broker?.status !== 'connected') return;
     setResourceLoading(true);
     try {
-      const [fundsRes, posRes, ordRes] = await Promise.allSettled([
+      const [fundsRes, posRes, ordRes, holdRes] = await Promise.allSettled([
         api('/broker/funds'),
         api('/broker/positions'),
         api('/broker/orders'),
+        api('/broker/holdings'),
       ]);
       if (fundsRes.status === 'fulfilled') setFundsData(fundsRes.value);
       if (posRes.status === 'fulfilled') setPositionsData(posRes.value);
       if (ordRes.status === 'fulfilled' && Array.isArray(ordRes.value)) setOrdersData(ordRes.value);
+      if (holdRes.status === 'fulfilled' && Array.isArray(holdRes.value)) setHoldingsData(holdRes.value);
     } catch {
       // Non-critical background refresh
     } finally {
@@ -138,7 +141,10 @@ export default function ZerodhaPage() {
 
   // Copy redirect URL
   const handleCopyRedirect = () => {
-    const url = broker?.redirect_url || 'https://web-production-dd552f1c.up.railway.app/api/broker/callback';
+    const url =
+      broker?.redirect_url ||
+      (typeof window !== 'undefined' ? `${window.location.origin}/api/broker/callback` : '');
+    if (!url) return;
     navigator.clipboard.writeText(url).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
@@ -252,20 +258,25 @@ export default function ZerodhaPage() {
       return;
     }
 
+    if (!key) {
+      setError('Please enter your Kite Connect API Key when updating credentials.');
+      setKiteBusy(false);
+      return;
+    }
+
     try {
-      const res = await api<BrokerStatus>('/broker/config', {
+      await api('/broker/config', {
         method: 'POST',
         body: JSON.stringify({
-          api_key: key || broker?.api_key_masked || '',
+          api_key: key,
           api_secret: secret,
           expected_user: client,
         }),
       });
-      setBroker(res);
       setKiteApiSecret('');
       setShowEditCredentials(false);
       setMessage('Zerodha Kite credentials encrypted and saved securely! You can now connect in 1 click.');
-      fetchBrokerStatus();
+      await fetchBrokerStatus();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to save Kite credentials');
     } finally {
@@ -280,13 +291,13 @@ export default function ZerodhaPage() {
     setError('');
     setMessage('');
     try {
-      const res = await api<BrokerStatus>('/broker/disconnect', { method: 'POST' });
-      setBroker(res);
+      await api('/broker/disconnect', { method: 'POST' });
       setFundsData(null);
       setPositionsData(null);
       setOrdersData([]);
+      setHoldingsData([]);
       setMessage('Zerodha disconnected. System restored safely to Paper Mode.');
-      fetchBrokerStatus();
+      await fetchBrokerStatus();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to disconnect Zerodha');
     } finally {
@@ -583,6 +594,13 @@ export default function ZerodhaPage() {
                 >
                   <Activity size={14} /> Today's Orders
                 </button>
+                <button
+                  type="button"
+                  className={`zerodha-tab-btn ${operationalTab === 'holdings' ? 'active' : ''}`}
+                  onClick={() => setOperationalTab('holdings')}
+                >
+                  <Wallet size={14} /> Holdings ({holdingsData.length})
+                </button>
               </div>
             </div>
 
@@ -657,43 +675,87 @@ export default function ZerodhaPage() {
             ) : (
                 <p className="empty">No active open positions on Zerodha right now.</p>
               )
-            ) : ordersData && ordersData.length > 0 ? (
+            ) : operationalTab === 'orders' ? (
+              ordersData && ordersData.length > 0 ? (
+                <div className="mm-table-wrap">
+                  <table className="mm-table">
+                    <thead>
+                      <tr>
+                        <th>Time</th>
+                        <th>Order ID</th>
+                        <th>Symbol</th>
+                        <th>Type</th>
+                        <th>Side</th>
+                        <th>Qty</th>
+                        <th>Price</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ordersData.map((o: any, idx: number) => (
+                        <tr key={idx}>
+                          <td>{timeIst(o.order_timestamp)}</td>
+                          <td><code style={{ fontSize: '0.8rem' }}>{o.order_id}</code></td>
+                          <td><strong>{o.tradingsymbol}</strong></td>
+                          <td><span className="mm-mode-tag paper">{o.order_type}</span></td>
+                          <td><span className={`badge ${o.transaction_type === 'BUY' ? 'buy' : 'sell'}`}>{o.transaction_type}</span></td>
+                          <td>{o.filled_quantity} / {o.quantity}</td>
+                          <td>{fmtPrice(o.average_price || o.price)}</td>
+                          <td>
+                            <span className={`mm-state-pill ${o.status === 'COMPLETE' ? 'filled' : o.status === 'REJECTED' ? 'rejected' : 'running'}`}>
+                              {o.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="empty">No broker orders placed through Zerodha today.</p>
+              )
+            ) : holdingsData && holdingsData.length > 0 ? (
               <div className="mm-table-wrap">
                 <table className="mm-table">
                   <thead>
                     <tr>
-                      <th>Time</th>
-                      <th>Order ID</th>
                       <th>Symbol</th>
-                      <th>Type</th>
-                      <th>Side</th>
                       <th>Qty</th>
-                      <th>Price</th>
-                      <th>Status</th>
+                      <th>Avg Price</th>
+                      <th>LTP</th>
+                      <th>Day Change</th>
+                      <th>Total P&amp;L</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {ordersData.map((o: any, idx: number) => (
-                      <tr key={idx}>
-                        <td>{timeIst(o.order_timestamp)}</td>
-                        <td><code style={{ fontSize: '0.8rem' }}>{o.order_id}</code></td>
-                        <td><strong>{o.tradingsymbol}</strong></td>
-                        <td><span className="mm-mode-tag paper">{o.order_type}</span></td>
-                        <td><span className={`badge ${o.transaction_type === 'BUY' ? 'buy' : 'sell'}`}>{o.transaction_type}</span></td>
-                        <td>{o.filled_quantity} / {o.quantity}</td>
-                        <td>{fmtPrice(o.average_price || o.price)}</td>
-                        <td>
-                          <span className={`mm-state-pill ${o.status === 'COMPLETE' ? 'filled' : o.status === 'REJECTED' ? 'rejected' : 'running'}`}>
-                            {o.status}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                    {holdingsData.map((h: any, idx: number) => {
+                      const qty = Number(h.quantity ?? 0) + Number(h.t1_quantity ?? 0);
+                      const pnl = Number(h.pnl ?? 0);
+                      const dayPct = Number(h.day_change_percentage ?? 0);
+                      return (
+                        <tr key={idx}>
+                          <td><strong>{h.tradingsymbol}</strong> <small>({h.exchange || 'NSE'})</small></td>
+                          <td>{qty}</td>
+                          <td>{fmtPrice(h.average_price)}</td>
+                          <td>{fmtPrice(h.last_price)}</td>
+                          <td>
+                            <span className={`mm-outcome ${dayPct >= 0 ? 'profit' : 'loss'}`}>
+                              {dayPct >= 0 ? '+' : ''}{dayPct.toFixed(2)}%
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`mm-outcome ${pnl >= 0 ? 'profit' : 'loss'}`}>
+                              {fmtInr(pnl)}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             ) : (
-              <p className="empty">No broker orders placed through Zerodha today.</p>
+              <p className="empty">No equity holdings found in Zerodha Demat account.</p>
             )}
           </section>
 

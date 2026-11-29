@@ -86,29 +86,43 @@ def place_safety_gtt(
     # For a BUY position, exit is SELL. For a SELL position, exit is BUY.
     exit_type = 'SELL' if side.upper() == 'BUY' else 'BUY'
 
+    # Zerodha GTT requires trigger_values to be strictly positive and sorted ascending.
+    stop_val = max(0.05, round(stoploss_price, 2))
+    target_val = max(0.05, round(target_price, 2))
+    legs = sorted(
+        [
+            (
+                stop_val,
+                {
+                    'transaction_type': exit_type,
+                    'quantity': quantity,
+                    'order_type': 'LIMIT',
+                    'product': prod,
+                    'price': stop_val,
+                },
+            ),
+            (
+                target_val,
+                {
+                    'transaction_type': exit_type,
+                    'quantity': quantity,
+                    'order_type': 'LIMIT',
+                    'product': prod,
+                    'price': target_val,
+                },
+            ),
+        ],
+        key=lambda item: item[0],
+    )
+
     condition = {
         'exchange': ex,
         'tradingsymbol': tradingsymbol,
-        'trigger_values': [round(stoploss_price, 2), round(target_price, 2)],
-        'last_price': round(last_price, 2),
+        'trigger_values': [legs[0][0], legs[1][0]],
+        'last_price': max(0.05, round(last_price, 2)),
     }
 
-    orders = [
-        {
-            'transaction_type': exit_type,
-            'quantity': quantity,
-            'order_type': 'LIMIT',
-            'product': prod,
-            'price': round(stoploss_price, 2),
-        },
-        {
-            'transaction_type': exit_type,
-            'quantity': quantity,
-            'order_type': 'LIMIT',
-            'product': prod,
-            'price': round(target_price, 2),
-        },
-    ]
+    orders = [legs[0][1], legs[1][1]]
 
     payload = {
         'type': 'two-leg',

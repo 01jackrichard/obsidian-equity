@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Protocol
 from urllib.parse import urlencode
 import httpx
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from .config import settings
 
 
@@ -178,13 +178,18 @@ class KiteAdapter:
         return self._request('DELETE', f'/orders/{variety}/{order_id}')
 
 
-def encrypt(value: str) -> str:
+def _get_fernet() -> MultiFernet:
     if not settings.encryption_key:
         raise RuntimeError('ENCRYPTION_KEY is not configured')
-    return Fernet(settings.encryption_key.encode()).encrypt(value.encode()).decode()
+    keys = [Fernet(k.strip().encode()) for k in settings.encryption_key.split(',') if k.strip()]
+    if not keys:
+        raise RuntimeError('ENCRYPTION_KEY is not configured')
+    return MultiFernet(keys)
+
+
+def encrypt(value: str) -> str:
+    return _get_fernet().encrypt(value.encode()).decode()
 
 
 def decrypt(value: str) -> str:
-    if not settings.encryption_key:
-        raise RuntimeError('ENCRYPTION_KEY is not configured')
-    return Fernet(settings.encryption_key.encode()).decrypt(value.encode()).decode()
+    return _get_fernet().decrypt(value.encode()).decode()

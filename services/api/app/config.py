@@ -55,7 +55,11 @@ class Settings(BaseSettings):
             raise RuntimeError('Remote deployments require HTTPS PUBLIC_ORIGIN and SECURE_COOKIES=true')
         if self.encryption_key:
             try:
-                Fernet(self.encryption_key)
+                keys = [k.strip() for k in self.encryption_key.split(',') if k.strip()]
+                if not keys:
+                    raise ValueError('Empty key')
+                for k in keys:
+                    Fernet(k)
             except (ValueError, TypeError):
                 raise RuntimeError('ENCRYPTION_KEY must be a valid Fernet key') from None
         if (self.live_trading_enabled or self.live_fo_enabled or self.external_user_live_trading_enabled) and not self.encryption_key:
