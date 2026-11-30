@@ -310,6 +310,11 @@ export default function ExecutionNodesPage() {
     }
   }
 
+  const activeSummaryDevice =
+    devices.find(d => d.is_lease_holder) ||
+    devices.find(d => d.configured_role === 'ACTIVE') ||
+    devices[0];
+
   return (
     <div className="mm-page-stack">
       {/* Hero / System Overview Banner */}
@@ -364,7 +369,7 @@ export default function ExecutionNodesPage() {
           <div>
             <small style={{ color: 'var(--text-muted)' }}>AGENT STATUS</small>
             <div style={{ fontWeight: 600, marginTop: '4px' }}>
-              {devices[0]?.status || 'STOPPED'}
+              {activeSummaryDevice ? `${activeSummaryDevice.status} (${activeSummaryDevice.device_name})` : 'STOPPED'}
             </div>
           </div>
           <div>

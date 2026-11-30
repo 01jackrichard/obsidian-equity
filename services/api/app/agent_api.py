@@ -1014,7 +1014,12 @@ def prepare_start_device(device_id: str, user=Depends(current_user), db=Depends(
         'prepared': True,
         'device_id': device_id,
         'command': 'Start-ScheduledTask -TaskName "MatrixMarketExecutionAgent"',
-        'script_command': 'powershell -ExecutionPolicy Bypass -File "C:\\Work\\Webtrade\\services\\local-execution-agent\\scripts\\start.ps1"',
+        'script_command': (
+            'powershell -ExecutionPolicy Bypass -Command '
+            '"if (Test-Path \\"$env:LOCALAPPDATA\\ObsidianEquity\\local-execution-agent\\scripts\\start.ps1\\") '
+            '{ & \\"$env:LOCALAPPDATA\\ObsidianEquity\\local-execution-agent\\scripts\\start.ps1\\" } '
+            'else { & \\"C:\\Work\\Webtrade\\services\\local-execution-agent\\scripts\\start.ps1\\" }"'
+        ),
     }
 
 

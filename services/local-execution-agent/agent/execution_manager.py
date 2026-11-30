@@ -202,7 +202,9 @@ class ExecutionManager:
             import os
             from .device import get_public_ip
             self.last_ip_check_at = now
-            self.current_public_ip = get_public_ip()
+            detected_ip = get_public_ip() or get_public_ip()
+            if detected_ip:
+                self.current_public_ip = detected_ip
             os.environ['AGENT_WHITELISTED_IP'] = self.config.whitelisted_public_ip
             os.environ['AGENT_PUBLIC_IP'] = self.current_public_ip or ''
             if self.current_public_ip != self.config.whitelisted_public_ip:

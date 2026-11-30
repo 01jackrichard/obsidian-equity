@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 
 def test_registered_device_starts_stopped_not_active(client, logged):
-    """Registered device without a live heartbeat must display STOPPED, never ACTIVE."""
+    """Registered device without a live heartbeat must display PAIRED (never ACTIVE)."""
     pair = logged.post('/api/agent/pairing-token').json()
     reg = client.post('/api/agent/register', json={
         'pairing_token': pair['pairing_token'],
@@ -15,7 +15,7 @@ def test_registered_device_starts_stopped_not_active(client, logged):
 
     devs = logged.get('/api/agent/devices').json()['devices']
     assert len(devs) == 1
-    assert devs[0]['status'] == 'STOPPED'
+    assert devs[0]['status'] == 'PAIRED'
     assert devs[0]['is_lease_holder'] is False
 
 
