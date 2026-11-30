@@ -43,7 +43,14 @@ class CloudAgentClient:
         except Exception as e:
             return False, f"Connection to Cloud API failed: {e}"
 
-    def pair_device(self, pairing_token: str, device_name: str, public_ip: Optional[str], os_info: Optional[str]) -> Dict[str, Any]:
+    def pair_device(
+        self,
+        pairing_token: str,
+        device_name: str,
+        public_ip: Optional[str],
+        os_info: Optional[str],
+        enrollment_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Pairs this machine with the cloud platform using a single-use token."""
         url = f"{self.api_origin}/api/agent/register"
         payload = {
@@ -54,6 +61,8 @@ class CloudAgentClient:
             'public_ip': public_ip,
             'os_info': os_info,
         }
+        if enrollment_id:
+            payload['enrollment_id'] = enrollment_id
         with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             res = client.post(url, json=payload)
             if res.status_code == 200:
@@ -109,3 +118,39 @@ class CloudAgentClient:
         except Exception as e:
             log.warning(f"Could not release execution lease during shutdown: {e}")
         return {'released': False}
+
+    def report_enrollment_progress(
+        self,
+        enrollment_id: str,
+        *,
+        stage: Optional[str] = None,
+        steps: Optional[Dict[str, str]] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
+        error: Optional[str] = None,
+        completed: bool = False,
+        enrollment_token: Optional[str] = None,
+    ) -> None:
+        """Reports real-time onboarding progress to the Cloud API without exposing secrets."""
+        if not enrollment_id:
+            return
+        url = f"{self.api_origin}/api/agent/enrollments/{enrollment_id}/progress"
+        headers = self._headers()
+        if enrollment_token:
+            headers['X-Enrollment-Token'] = enrollment_token
+        payload: Dict[str, Any] = {
+            'device_id': self.device_id,
+            'completed': completed,
+        }
+        if stage:
+            payload['stage'] = stage
+        if steps:
+            payload['steps'] = steps
+        if diagnostics:
+            payload['diagnostics'] = diagnostics
+        if error is not None:
+            payload['error'] = error
+        try:
+            with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+                client.post(url, json=payload, headers=headers)
+        except Exception as e:
+            log.debug(f"Could not report enrollment progress: {e}")

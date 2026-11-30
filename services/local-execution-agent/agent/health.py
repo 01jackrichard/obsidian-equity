@@ -46,7 +46,7 @@ class HealthChecker:
             results['overall_healthy'] = False
 
         # 2. Critical Python Dependencies
-        dependencies = ['httpx', 'sqlalchemy', 'pydantic', 'cryptography']
+        dependencies = ['httpx', 'sqlalchemy', 'psycopg', 'pydantic', 'pydantic_settings', 'cryptography']
         missing_deps = []
         for dep in dependencies:
             try:
@@ -154,46 +154,124 @@ class HealthChecker:
                 'remediation': "Generate pairing token on dashboard and run 'python -m agent.main --pair <token>' or .\\scripts\\configure.ps1",
             })
 
-        # 7. Database Connectivity (if database_url is provided)
+        # 7. Database Connectivity, TLS, Independent Advisory Lock & Permissions
         if self.config.database_url:
             try:
                 from sqlalchemy import create_engine, text
                 engine = create_engine(self.config.database_url, pool_pre_ping=True)
                 with engine.connect() as conn:
-                    val = conn.execute(text("SELECT 1")).scalar()
-                    # Check advisory lock capability
+                    conn.execute(text("SELECT 1")).scalar()
                     dialect = engine.dialect.name
-                    advisory_lock_ok = True
-                    if dialect == 'postgresql':
-                        lock_val = conn.execute(text("SELECT pg_try_advisory_xact_lock(72193624)")).scalar()
-                        advisory_lock_ok = bool(lock_val)
-                    
                     is_pg = (dialect == 'postgresql')
+                    tls_ok = True
+                    if is_pg:
+                        tls_val = conn.execute(
+                            text("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+                        ).scalar()
+                        tls_ok = bool(tls_val)
+
                     results['checks'].append({
-                        'name': 'Database Connectivity',
-                        'status': 'PASS' if is_pg else 'WARN',
+                        'name': 'Database Connectivity & TLS',
+                        'status': 'PASS' if (is_pg and tls_ok) else ('WARN' if not is_pg else 'FAIL'),
                         'details': (
-                            f"Connected to {dialect} database successfully (Advisory Lock: {advisory_lock_ok})"
+                            f"Connected to PostgreSQL over TLS (ssl={tls_ok})"
                             if is_pg
-                            else f"Connected to local {dialect} fallback (Advisory Lock: {advisory_lock_ok}); production requires Railway PostgreSQL (sslmode=require)"
+                            else f"Connected to local {dialect} fallback; production requires Railway PostgreSQL (sslmode=require)"
                         ),
-                        'remediation': None if is_pg else "Set production PostgreSQL DATABASE_URL via --set-db or configure.ps1",
+                        'remediation': None if (is_pg and tls_ok) else "Ensure DATABASE_URL uses Railway PostgreSQL with ?sslmode=require",
                     })
+                    if is_pg and not tls_ok:
+                        results['overall_healthy'] = False
+
+                    if is_pg:
+                        # Independent diagnostic lock key (72193699) — separate from live lease lock (72193625)
+                        try:
+                            lock_val = conn.execute(text("SELECT pg_try_advisory_xact_lock(72193699)")).scalar()
+                            results['checks'].append({
+                                'name': 'PostgreSQL Advisory Lock',
+                                'status': 'PASS' if lock_val else 'WARN',
+                                'details': (
+                                    "Independent advisory lock acquisition verified"
+                                    if lock_val
+                                    else "Diagnostic advisory lock contended (database connectivity & permissions unaffected)"
+                                ),
+                            })
+                        except Exception as le:
+                            results['checks'].append({
+                                'name': 'PostgreSQL Advisory Lock',
+                                'status': 'WARN',
+                                'details': f"Advisory lock check skipped: {le}",
+                            })
+
+                    # Verify required least-privilege table & column permissions
+                    perm_errors = []
+                    for tbl_sql in (
+                        "SELECT COUNT(*) FROM trading_sessions",
+                        "SELECT COUNT(*) FROM records",
+                        "SELECT COUNT(*) FROM heartbeats",
+                        "SELECT COUNT(*) FROM commands",
+                        "SELECT id, disabled, role FROM users LIMIT 1",
+                        "SELECT user_id, account, expires FROM broker_connections LIMIT 1",
+                    ):
+                        try:
+                            conn.execute(text(tbl_sql)).fetchone()
+                        except Exception as pe:
+                            perm_errors.append(str(pe).splitlines()[0])
+
+                    perm_ok = len(perm_errors) == 0
+                    results['checks'].append({
+                        'name': 'Database Table & Column Permissions',
+                        'status': 'PASS' if perm_ok else 'FAIL',
+                        'details': (
+                            "Verified required table and column permissions"
+                            if perm_ok
+                            else f"Missing required permissions: {'; '.join(perm_errors[:2])}"
+                        ),
+                        'remediation': None if perm_ok else "Verify execution_agent least-privilege grants on PostgreSQL",
+                    })
+                    if not perm_ok:
+                        results['overall_healthy'] = False
             except Exception as e:
                 results['checks'].append({
-                    'name': 'Database Connectivity',
+                    'name': 'Database Connectivity & TLS',
                     'status': 'FAIL',
                     'details': f"Failed to connect to database: {e}",
-                    'remediation': "Verify DATABASE_URL in credentials.enc / config and ensure Railway Postgres is reachable",
+                    'remediation': "Verify DATABASE_URL and ensure Railway Postgres is reachable over TLS",
                 })
                 results['overall_healthy'] = False
         else:
             results['checks'].append({
-                'name': 'Database Connectivity',
-                'status': 'WARN',
+                'name': 'Database Connectivity & TLS',
+                'status': 'FAIL',
                 'details': "DATABASE_URL not configured locally",
-                'remediation': "Configure DATABASE_URL via configure.ps1 or credentials.enc",
+                'remediation': "Re-run device onboarding to provision credentials securely",
             })
+            results['overall_healthy'] = False
+
+        # 7b. Configuration Completeness & Fernet Key Validation
+        fkey_ok = False
+        if self.config.fernet_key:
+            try:
+                from cryptography.fernet import Fernet
+                for k in self.config.fernet_key.split(','):
+                    if k.strip():
+                        Fernet(k.strip().encode())
+                fkey_ok = True
+            except Exception:
+                fkey_ok = False
+        cfg_ok = bool(self.config.api_origin and self.config.device_id and self.config.agent_token and self.config.database_url and fkey_ok)
+        results['checks'].append({
+            'name': 'Configuration Completeness',
+            'status': 'PASS' if cfg_ok else 'FAIL',
+            'details': (
+                "All required runtime credentials and encryption key verified"
+                if cfg_ok
+                else "Incomplete local configuration (missing or invalid encryption key / pairing / DB URL)"
+            ),
+            'remediation': None if cfg_ok else "Re-run onboarding or Retry from the Devices dashboard",
+        })
+        if not cfg_ok:
+            results['overall_healthy'] = False
 
         # 8. Zerodha Kite API Key Check
         if self.config.kite_api_key:

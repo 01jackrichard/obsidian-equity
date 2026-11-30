@@ -72,6 +72,34 @@ def parse_args():
         action='store_true',
         help="Enable detailed DEBUG logging.",
     )
+    parser.add_argument(
+        '--onboard',
+        action='store_true',
+        help="Run automated one-click onboarding (reads enrollment token from stdin).",
+    )
+    parser.add_argument(
+        '--enrollment-id',
+        type=str,
+        default='',
+        help="Enrollment session ID for automated onboarding.",
+    )
+    parser.add_argument(
+        '--device-name',
+        type=str,
+        default='',
+        help="Override device display name during onboarding.",
+    )
+    parser.add_argument(
+        '--api-url',
+        type=str,
+        default='',
+        help="Cloud API origin during onboarding.",
+    )
+    parser.add_argument(
+        '--json',
+        action='store_true',
+        help="Output structured JSON diagnostics when used with --doctor.",
+    )
     return parser.parse_args()
 
 
@@ -86,6 +114,174 @@ def acquire_single_instance_lock(base_dir):
         return f
     except Exception:
         return None
+
+
+def _snapshot_files(paths):
+    """Capture original file bytes for rollback if onboarding fails."""
+    snap = {}
+    for p in paths:
+        snap[p] = p.read_bytes() if p.exists() else None
+    return snap
+
+
+def _restore_files(snap):
+    """Restore original files (or delete newly created partial files) on rollback."""
+    for p, content in snap.items():
+        try:
+            if content is None:
+                if p.exists():
+                    p.unlink()
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+        except Exception as e:
+            log.warning(f"Rollback could not restore {p.name}: {e}")
+
+
+def _write_paper_only_env(base_dir):
+    """Enforce paper-only local environment flags during onboarding."""
+    env_file = base_dir / '.env'
+    env_file.write_text(
+        "LIVE_TRADING_ENABLED=false\n"
+        "LIVE_FO_ENABLED=false\n"
+        "EXTERNAL_USER_LIVE_TRADING_ENABLED=false\n",
+        encoding='utf-8',
+    )
+
+
+def run_onboarding(config, args) -> int:
+    """Automated one-click onboarding: pair, provision DPAPI credentials, run diagnostics, and report idle heartbeat."""
+    import json as _json
+    from cryptography.fernet import Fernet
+
+    if args.api_url:
+        config.api_origin = args.api_url.rstrip('/')
+    if args.device_name:
+        config.device_name = args.device_name.strip()
+
+    enrollment_token = os.getenv('OBSIDIAN_ENROLLMENT_TOKEN', '').strip()
+    if not enrollment_token and not sys.stdin.isatty():
+        enrollment_token = sys.stdin.read().strip()
+    if not enrollment_token:
+        print("[ERROR] Enrollment token must be provided via stdin or OBSIDIAN_ENROLLMENT_TOKEN.")
+        return 1
+
+    enrollment_id = (args.enrollment_id or '').strip()
+    tracked_files = [
+        config.config_dir / 'config.json',
+        config.config_dir / 'credentials.enc',
+        config.base_dir / '.env',
+    ]
+    backup = _snapshot_files(tracked_files)
+    client = CloudAgentClient(config.api_origin, config.device_id)
+
+    def report(stage=None, steps=None, diagnostics=None, error=None, completed=False):
+        if enrollment_id:
+            client.report_enrollment_progress(
+                enrollment_id,
+                stage=stage,
+                steps=steps,
+                diagnostics=diagnostics,
+                error=error,
+                completed=completed,
+                enrollment_token=enrollment_token,
+            )
+
+    try:
+        report(stage='PAIRING', steps={'device_pairing': 'in_progress', 'cloud_api_connection': 'in_progress'})
+        public_ip = get_public_ip()
+        meta = get_system_metadata()
+        os_info = f"{meta.get('system')} {meta.get('release')} ({meta.get('architecture')})"
+
+        res = client.pair_device(
+            pairing_token=enrollment_token,
+            device_name=config.device_name,
+            public_ip=public_ip,
+            os_info=os_info,
+            enrollment_id=enrollment_id or None,
+        )
+        config.agent_token = res.get('agent_token')
+        if not config.agent_token:
+            raise RuntimeError("Cloud API did not return an agent_token.")
+
+        prov = res.get('provisioned_credentials') or {}
+        db_url = (prov.get('database_url') or '').strip()
+        fkey = (prov.get('fernet_key') or '').strip()
+        if not db_url:
+            raise RuntimeError("Server did not provision AGENT_DATABASE_URL / external PostgreSQL URL.")
+        if not fkey:
+            raise RuntimeError("Server did not provision ENCRYPTION_KEY (fernet_key).")
+
+        Fernet(fkey.split(',')[0].strip().encode())
+        config.database_url = db_url
+        config.fernet_key = fkey
+        if public_ip and ':' not in public_ip:
+            config.whitelisted_public_ip = public_ip
+
+        save_agent_config(config)
+        _write_paper_only_env(config.base_dir)
+        os.environ['DATABASE_URL'] = config.database_url
+        os.environ['ENCRYPTION_KEY'] = config.fernet_key
+
+        report(
+            stage='VERIFYING',
+            steps={
+                'device_pairing': 'done',
+                'credential_provisioning': 'done',
+                'database_connection': 'in_progress',
+                'cloud_api_connection': 'done',
+                'health_verification': 'in_progress',
+            },
+        )
+
+        checker = HealthChecker(config)
+        diag = checker.run_all_checks()
+        failed_checks = [c for c in diag.get('checks', []) if c.get('status') == 'FAIL']
+        if failed_checks:
+            summary = "; ".join(f"{c['name']}: {c['details']}" for c in failed_checks)
+            raise RuntimeError(f"Diagnostic verification failed: {summary}")
+
+        # Send initial idle heartbeat so the dashboard shows CONNECTED (not trading)
+        client.agent_token = config.agent_token
+        client.send_heartbeat(
+            status='ONLINE',
+            public_ip=public_ip,
+            active_sessions_count=0,
+            broker_connected=False,
+            metrics={
+                'database_status': 'VERIFIED',
+                'diagnostics': diag,
+                'idle_onboarded': True,
+            },
+        )
+
+        report(
+            stage='COMPLETED',
+            steps={
+                'device_registration': 'done',
+                'agent_installation': 'done',
+                'dependency_installation': 'done',
+                'credential_provisioning': 'done',
+                'device_pairing': 'done',
+                'database_connection': 'done',
+                'cloud_api_connection': 'done',
+                'health_verification': 'done',
+            },
+            diagnostics=diag,
+            completed=True,
+        )
+        print(f"[SUCCESS] {config.device_name} ({config.device_id[:12]}...) is paired, verified, Connected, and Idle.")
+        return 0
+    except Exception as e:
+        err_msg = str(e)
+        _restore_files(backup)
+        report(
+            stage='FAILED',
+            steps={'health_verification': 'failed'},
+            error=err_msg,
+        )
+        print(f"[ERROR] Onboarding failed and rolled back: {err_msg}")
+        return 1
 
 
 def main():
@@ -193,9 +389,18 @@ def main():
 
     # 6. Handle Doctor
     if args.doctor:
+        import json as _json
         checker = HealthChecker(config)
+        if args.json:
+            report = checker.run_all_checks()
+            print(_json.dumps(report, indent=2))
+            sys.exit(0 if report['overall_healthy'] else 1)
         healthy = checker.print_diagnostics()
         sys.exit(0 if healthy else 1)
+
+    # 6b. Handle Automated One-Click Onboarding
+    if args.onboard:
+        sys.exit(run_onboarding(config, args))
 
     # 7. Handle Run
     if args.run:

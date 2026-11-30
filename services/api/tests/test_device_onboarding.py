@@ -1,0 +1,192 @@
+"""Comprehensive tests for One-Click Device Onboarding API, provisioning, and lifecycle."""
+import hashlib
+import io
+import json
+import zipfile
+from datetime import datetime, timedelta, timezone
+from cryptography.fernet import Fernet
+
+from app.config import settings
+from app.db import Record, Token
+from app.auth import digest
+
+
+def test_enrollment_lifecycle_and_bundle_integrity(logged, client, monkeypatch):
+    """Scenario 1: Successful new device enrollment, installer download, bundle SHA-256, and CONNECTED state."""
+    fkey = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, 'encryption_key', fkey)
+    monkeypatch.setattr(settings, 'agent_database_url', 'postgresql+psycopg://execution_agent:test@maglev.proxy.rlwy.net:48269/railway?sslmode=require')
+
+    # 1. Owner creates enrollment
+    res = logged.post('/api/agent/enrollments', json={'device_name': 'Node-Design'})
+    assert res.status_code == 200, res.text
+    enr = res.json()
+    eid = enr['enrollment_id']
+    etok = enr['enrollment_token']
+    assert enr['stage'] == 'AWAITING_INSTALLER'
+    assert enr['steps']['device_registration'] == 'done'
+    assert 'database_url' not in json.dumps(enr)
+    assert fkey not in json.dumps(enr)
+
+    # 2. Download Windows .cmd installer (must not contain DB URL or Fernet key)
+    inst = logged.post(f'/api/agent/enrollments/{eid}/installer', json={'enrollment_token': etok})
+    assert inst.status_code == 200
+    assert 'ObsidianEquity-Setup-Node-Design.cmd' in inst.headers.get('content-disposition', '')
+    assert b'execution_agent:test' not in inst.content
+    assert fkey.encode() not in inst.content
+
+    # 3. Download bundle.zip and verify SHA-256 header
+    b_res = client.get('/api/agent/bundle.zip')
+    assert b_res.status_code == 200
+    expected_sha = b_res.headers['x-bundle-sha256']
+    assert hashlib.sha256(b_res.content).hexdigest() == expected_sha
+    with zipfile.ZipFile(io.BytesIO(b_res.content)) as zf:
+        names = set(zf.namelist())
+        assert 'local-execution-agent/agent/main.py' in names
+        assert 'api/app/worker.py' in names
+
+    # 4. Installer reports early progress via X-Enrollment-Token
+    prog = client.post(
+        f'/api/agent/enrollments/{eid}/progress',
+        json={'stage': 'INSTALLING_AGENT', 'steps': {'agent_installation': 'done'}},
+        headers={'X-Enrollment-Token': etok},
+    )
+    assert prog.status_code == 200
+
+    # 5. Device registers and receives provisioned credentials over HTTPS
+    reg = client.post('/api/agent/register', json={
+        'pairing_token': etok,
+        'device_id': 'node-design-test-id',
+        'device_name': 'Node-Design',
+        'public_ip': '136.185.14.223',
+        'os_info': 'Windows 11 (AMD64)',
+        'enrollment_id': eid,
+    })
+    assert reg.status_code == 200, reg.text
+    reg_data = reg.json()
+    agent_token = reg_data['agent_token']
+    assert reg_data['provisioned_credentials']['fernet_key'] == fkey
+    assert 'sslmode=require' in reg_data['provisioned_credentials']['database_url']
+
+    # Before first heartbeat, device must show PAIRED (not CONNECTED)
+    devs_before = logged.get('/api/agent/devices').json()['devices']
+    nd_before = next(d for d in devs_before if d['device_id'] == 'node-design-test-id')
+    assert nd_before['status'] == 'PAIRED'
+
+    # 6. Initial idle heartbeat transitions device to CONNECTED (or ACTIVE if first device)
+    hb = client.post(
+        '/api/agent/heartbeat',
+        json={
+            'device_id': 'node-design-test-id',
+            'status': 'ONLINE',
+            'public_ip': '136.185.14.223',
+            'active_sessions_count': 0,
+            'broker_connected': False,
+            'metrics': {
+                'database_status': 'VERIFIED',
+                'diagnostics': {'overall_healthy': True, 'checks': [{'name': 'Database Connectivity & TLS', 'status': 'PASS', 'details': 'OK'}]},
+            },
+        },
+        headers={'X-Agent-Token': agent_token},
+    )
+    assert hb.status_code == 200
+
+    # Mark enrollment completed
+    comp = client.post(
+        f'/api/agent/enrollments/{eid}/progress',
+        json={'stage': 'COMPLETED', 'completed': True, 'steps': {'health_verification': 'done'}},
+        headers={'X-Agent-Token': agent_token},
+    )
+    assert comp.status_code == 200
+
+    enr_status = logged.get(f'/api/agent/enrollments/{eid}').json()
+    assert enr_status['stage'] == 'COMPLETED'
+
+    devs_after = logged.get('/api/agent/devices').json()['devices']
+    nd_after = next(d for d in devs_after if d['device_id'] == 'node-design-test-id')
+    assert nd_after['status'] in {'CONNECTED', 'ACTIVE'}
+    assert nd_after['database_status'] == 'VERIFIED'
+
+
+def test_expired_and_reused_enrollment_credentials(logged, client, database):
+    """Scenarios 2 & 3: Expired and reused enrollment credentials are rejected."""
+    enr = logged.post('/api/agent/enrollments', json={'device_name': 'Expired-Node'}).json()
+    eid = enr['enrollment_id']
+    etok = enr['enrollment_token']
+
+    # Force token expiration
+    with database() as db:
+        tok_row = db.get(Token, digest(etok))
+        tok_row.expires = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        for r in db.query(Record).filter(Record.kind == 'device_enrollment').all():
+            d = json.loads(r.payload)
+            if d.get('enrollment_id') == eid:
+                d['expires_at'] = tok_row.expires
+                r.payload = json.dumps(d)
+        db.commit()
+
+    # Installer download rejected when expired
+    inst = logged.post(f'/api/agent/enrollments/{eid}/installer', json={'enrollment_token': etok})
+    assert inst.status_code == 400
+
+    # Registration rejected when expired
+    reg_exp = client.post('/api/agent/register', json={
+        'pairing_token': etok,
+        'device_id': 'expired-dev',
+        'device_name': 'Expired-Node',
+    })
+    assert reg_exp.status_code == 400
+
+    # Polling status shows EXPIRED
+    st = logged.get(f'/api/agent/enrollments/{eid}').json()
+    assert st['stage'] == 'EXPIRED'
+
+    # Reused token test: fresh enrollment -> register once -> second register fails
+    enr2 = logged.post('/api/agent/enrollments', json={'device_name': 'SingleUse-Node'}).json()
+    r1 = client.post('/api/agent/register', json={
+        'pairing_token': enr2['enrollment_token'],
+        'device_id': 'single-use-1',
+        'device_name': 'SingleUse-Node',
+    })
+    assert r1.status_code == 200
+    r2 = client.post('/api/agent/register', json={
+        'pairing_token': enr2['enrollment_token'],
+        'device_id': 'single-use-2',
+        'device_name': 'SingleUse-Node',
+    })
+    assert r2.status_code == 400
+
+
+def test_disconnect_and_reconnect_device(logged, client):
+    """Scenario 8: Device disconnection and reconnection preserves registration and toggles status."""
+    enr = logged.post('/api/agent/enrollments', json={'device_name': 'Reconnect-Node'}).json()
+    reg = client.post('/api/agent/register', json={
+        'pairing_token': enr['enrollment_token'],
+        'device_id': 'reconnect-dev-1',
+        'device_name': 'Reconnect-Node',
+    }).json()
+    tok = reg['agent_token']
+
+    # Heartbeat -> CONNECTED/ACTIVE
+    client.post(
+        '/api/agent/heartbeat',
+        json={'device_id': 'reconnect-dev-1', 'status': 'ONLINE'},
+        headers={'X-Agent-Token': tok},
+    )
+    # Disconnect via dashboard endpoint
+    disc = logged.post('/api/agent/devices/reconnect-dev-1/disconnect')
+    assert disc.status_code == 200
+
+    devs = logged.get('/api/agent/devices').json()['devices']
+    nd = next(d for d in devs if d['device_id'] == 'reconnect-dev-1')
+    assert nd['status'] == 'STOPPED'
+
+    # Reconnect with new heartbeat
+    client.post(
+        '/api/agent/heartbeat',
+        json={'device_id': 'reconnect-dev-1', 'status': 'ONLINE'},
+        headers={'X-Agent-Token': tok},
+    )
+    devs2 = logged.get('/api/agent/devices').json()['devices']
+    nd2 = next(d for d in devs2 if d['device_id'] == 'reconnect-dev-1')
+    assert nd2['status'] in {'CONNECTED', 'ACTIVE'}

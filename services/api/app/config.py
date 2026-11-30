@@ -6,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
     database_url: str = 'sqlite:///./hermes.db'
+    agent_database_url: str = ''
     redis_url: str = 'redis://localhost:6379/0'
     public_origin: str = 'http://localhost:3000'
     secure_cookies: bool = True
@@ -24,7 +25,7 @@ class Settings(BaseSettings):
     smtp_password: str = ''
     smtp_from: str = ''
 
-    @field_validator('database_url', mode='before')
+    @field_validator('database_url', 'agent_database_url', mode='before')
     @classmethod
     def normalize_database_url(cls, value: str) -> str:
         """Ensure postgres:// and postgresql:// URLs use the installed psycopg v3 driver."""
@@ -35,6 +36,16 @@ class Settings(BaseSettings):
         if value.startswith('postgresql://'):
             return 'postgresql+psycopg://' + value[len('postgresql://'):]
         return value
+
+    def get_agent_database_url(self) -> str:
+        """Return the external TLS PostgreSQL URL for local execution agents, or empty if unavailable."""
+        candidate = (self.agent_database_url or '').strip()
+        if candidate:
+            return candidate
+        db = (self.database_url or '').strip()
+        if db.startswith('postgresql') and '.railway.internal' not in db:
+            return db
+        return ''
 
     @field_validator('public_origin', mode='before')
     @classmethod
