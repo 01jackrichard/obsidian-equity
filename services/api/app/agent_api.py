@@ -173,6 +173,9 @@ def _build_agent_bundle_zip() -> tuple[bytes, str]:
         req = agent_root / 'requirements.txt'
         if req.exists():
             zf.write(req, 'local-execution-agent/requirements.txt')
+        api_req = api_root / 'requirements.txt'
+        if api_req.exists():
+            zf.write(api_req, 'api/requirements.txt')
         for p in sorted(api_app_root.glob('*.py')):
             if p.is_file():
                 zf.write(p, f'api/app/{p.name}')
@@ -290,7 +293,13 @@ try {{
     }}
     $VenvPy = Join-Path $VenvDir 'Scripts\\python.exe'
     & $VenvPy -m pip install --upgrade pip --quiet
-    & $VenvPy -m pip install -r (Join-Path $AgentDir 'requirements.txt') pydantic-settings argon2-cffi --quiet
+    & $VenvPy -m pip install -r (Join-Path $AgentDir 'requirements.txt') --quiet
+    $ApiReq = Join-Path $ApiDir 'requirements.txt'
+    if (Test-Path $ApiReq) {{
+        & $VenvPy -m pip install -r $ApiReq --quiet
+    }} else {{
+        & $VenvPy -m pip install fastapi pydantic-settings argon2-cffi redis --quiet
+    }}
     Report-Progress 'PROVISIONING' @{{ dependency_installation = 'done'; credential_provisioning = 'in_progress' }}
 
     # 4. Run automated onboarding (pipes enrollment token via stdin, never CLI args)

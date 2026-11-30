@@ -236,9 +236,17 @@ def run_onboarding(config, args) -> int:
 
         checker = HealthChecker(config)
         diag = checker.run_all_checks()
+        db_chk = next((c for c in diag.get('checks', []) if 'Database Connectivity' in c.get('name', '')), None)
+        db_step_status = 'done' if (db_chk and db_chk.get('status') == 'PASS') else 'failed'
         failed_checks = [c for c in diag.get('checks', []) if c.get('status') == 'FAIL']
         if failed_checks:
             summary = "; ".join(f"{c['name']}: {c['details']}" for c in failed_checks)
+            report(
+                stage='FAILED',
+                steps={'database_connection': db_step_status, 'health_verification': 'failed'},
+                diagnostics=diag,
+                error=f"Diagnostic verification failed: {summary}",
+            )
             raise RuntimeError(f"Diagnostic verification failed: {summary}")
 
         # Send initial idle heartbeat so the dashboard shows CONNECTED (not trading)
