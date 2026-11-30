@@ -173,10 +173,17 @@ export default function ExecutionNodesPage() {
     setDownloadingInstaller(true);
     setError('');
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const me = await fetch('/api/me', { cache: 'no-store', credentials: 'include' });
+      if (me.ok) {
+        const meJson = await me.json();
+        if (meJson?.csrf) headers['X-CSRF-Token'] = meJson.csrf;
+      }
       const res = await fetch(`/api/agent/enrollments/${enrollment.enrollment_id}/installer`, {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
+        cache: 'no-store',
         body: JSON.stringify({ enrollment_token: enrollment.enrollment_token }),
       });
       if (!res.ok) {
