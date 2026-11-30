@@ -69,7 +69,15 @@ class KiteAdapter:
             with httpx.Client(timeout=10, follow_redirects=False, transport=self.transport) as client:
                 response = client.request(method, self.BASE + path, headers=headers, data=data, params=params)
             if response.status_code in {401, 403}:
-                raise BrokerAuthenticationError('Broker reauthentication required')
+                msg = 'Broker reauthentication required'
+                if response.status_code == 403:
+                    try:
+                        payload = json.loads(response.text)
+                        if isinstance(payload, dict) and payload.get('message'):
+                            msg = str(payload['message'])
+                    except Exception:
+                        pass
+                raise BrokerAuthenticationError(msg)
             if response.status_code >= 300:
                 msg = f'Broker request failed ({response.status_code})'
                 try:

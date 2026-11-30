@@ -4,6 +4,7 @@ import io
 import json
 import zipfile
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from cryptography.fernet import Fernet
 
 from app.config import settings
@@ -190,3 +191,90 @@ def test_disconnect_and_reconnect_device(logged, client):
     devs2 = logged.get('/api/agent/devices').json()['devices']
     nd2 = next(d for d in devs2 if d['device_id'] == 'reconnect-dev-1')
     assert nd2['status'] in {'CONNECTED', 'ACTIVE'}
+
+
+def test_direct_dma_order_routes_through_local_agent(logged, client, database, monkeypatch):
+    """Direct DMA /api/broker/order must require an active local agent when a device is registered, and route through it."""
+    from unittest.mock import patch
+    from app.db import BrokerConnection
+    from app.brokers import encrypt
+    from agent.bootstrap import AgentConfig
+    from agent.execution_manager import ExecutionManager
+    import tempfile, threading, time
+
+    monkeypatch.setattr(settings, 'live_trading_enabled', True)
+    monkeypatch.setattr(settings, 'live_fo_enabled', True)
+    monkeypatch.setattr(settings, 'kite_api_key', 'test-kite-key')
+    fkey = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, 'encryption_key', fkey)
+
+    class FakeAdapter:
+        def place_order(self, **kw):
+            return {'order_id': 'ZERODHA-LOCAL-12345'}
+
+    monkeypatch.setattr('app.main.get_active_kite_adapter', lambda db, uid: (FakeAdapter(), True))
+
+    # Register a local device (initially no active lease)
+    enr = logged.post('/api/agent/enrollments', json={'device_name': 'DMA-Node'}).json()
+    reg = client.post('/api/agent/register', json={
+        'pairing_token': enr['enrollment_token'],
+        'device_id': 'dma-node-1',
+        'device_name': 'DMA-Node',
+        'public_ip': '136.185.14.223',
+    }).json()
+    tok = reg['agent_token']
+
+    # Without active lease -> 409
+    res_no_lease = logged.post('/api/broker/order', json={
+        'exchange': 'NSE',
+        'tradingsymbol': 'RELIANCE',
+        'transaction_type': 'BUY',
+        'quantity': 1,
+        'product': 'MIS',
+        'order_type': 'MARKET',
+        'confirm_live': True,
+    })
+    assert res_no_lease.status_code == 409
+
+    # Acquire lease for dma-node-1
+    lease = client.post('/api/agent/lease/acquire', json={'device_id': 'dma-node-1'}, headers={'X-Agent-Token': tok}).json()
+    assert lease['acquired'] is True
+
+    # Simulate local agent ticking in background and placing order via mocked adapter
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = AgentConfig(
+            base_dir=Path(tmp),
+            config_dir=Path(tmp),
+            logs_dir=Path(tmp),
+            device_id='dma-node-1',
+            device_name='DMA-Node',
+            api_origin='https://web-production-dd552f1c.up.railway.app',
+            agent_token=tok,
+        )
+        mgr = ExecutionManager(cfg)
+
+        class FakeAdapter:
+            def place_order(self, **kw):
+                return {'order_id': 'ZERODHA-LOCAL-12345'}
+
+        def run_agent_once():
+            time.sleep(0.3)
+            with patch('app.db.SessionLocal', database), \
+                 patch('app.market_feed.get_active_kite_adapter', return_value=(FakeAdapter(), True)):
+                mgr._process_direct_orders()
+
+        t = threading.Thread(target=run_agent_once, daemon=True)
+        t.start()
+        res_ok = logged.post('/api/broker/order', json={
+            'exchange': 'NSE',
+            'tradingsymbol': 'RELIANCE',
+            'transaction_type': 'BUY',
+            'quantity': 1,
+            'product': 'MIS',
+            'order_type': 'MARKET',
+            'confirm_live': True,
+        })
+        t.join(timeout=3)
+
+    assert res_ok.status_code == 200, res_ok.text
+    assert res_ok.json()['order_id'] == 'ZERODHA-LOCAL-12345'

@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from .db import *
 from .auth import *
 from .schemas import *
-from .brokers import KiteAdapter, encrypt, decrypt
+from .brokers import KiteAdapter, BrokerError, encrypt, decrypt
 from .market_feed import get_kite_app_config, get_active_kite_adapter, router as market_router
 
 @asynccontextmanager
@@ -471,8 +471,45 @@ def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer)
         order_params['market_protection'] = '-1'
 
     try:
-        resp = adapter.place_order(**order_params)
-        order_id = str(resp.get('order_id') or '')
+        from .agent_api import _get_registered_devices, _get_active_lease
+        registered_devices = {
+            did: d for did, d in _get_registered_devices(db, user.id).items()
+            if d.get('status') != 'REVOKED'
+        }
+        if registered_devices:
+            lease = _get_active_lease(db, user_id=user.id)
+            if not lease.get('active_device_id'):
+                raise HTTPException(
+                    409,
+                    'No active Local Execution Agent is running. Start your Local Execution Agent on your whitelisted IP to place live Zerodha orders.',
+                )
+            cmd_id = uid()
+            db.add(Command(user_id=user.id, session_id=cmd_id, kind='direct_order', key=f'direct-order:{cmd_id}', done=False))
+            db.add(Record(user_id=user.id, session_id=cmd_id, kind='direct_order_req', payload=json.dumps(order_params)))
+            db.commit()
+
+            deadline = time.monotonic() + 12.0
+            res_payload = None
+            while time.monotonic() < deadline:
+                db.expire_all()
+                res_rec = db.scalar(
+                    select(Record)
+                    .where(Record.user_id == user.id, Record.session_id == cmd_id, Record.kind == 'direct_order_res')
+                    .limit(1)
+                )
+                if res_rec:
+                    res_payload = json.loads(res_rec.payload or '{}')
+                    break
+                time.sleep(0.25)
+
+            if res_payload is None:
+                raise HTTPException(504, 'Local Execution Agent did not respond in time. Verify your active laptop agent is running.')
+            if not res_payload.get('ok'):
+                raise BrokerError(res_payload.get('error') or 'Order rejected by Local Execution Agent')
+            order_id = str(res_payload.get('order_id') or '')
+        else:
+            resp = adapter.place_order(**order_params)
+            order_id = str(resp.get('order_id') or '')
         audit(db, user.id, 'BROKER_DIRECT_ORDER_PLACED', {
             'order_id': order_id,
             'exchange': body.exchange,
@@ -504,6 +541,8 @@ def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer)
             'tag': tag,
             'message': f"Order successfully submitted to Zerodha: {body.transaction_type} {body.quantity} {clean_symbol} ({body.product})",
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         audit(db, user.id, 'BROKER_DIRECT_ORDER_FAILED', {
             'symbol': clean_symbol,

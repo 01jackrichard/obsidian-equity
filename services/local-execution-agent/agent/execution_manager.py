@@ -213,6 +213,9 @@ class ExecutionManager:
                     f"whitelisted={self.config.whitelisted_public_ip}). Live broker orders blocked."
                 )
 
+        # Execute queued Direct DMA orders (from dashboard Instant Live Order Execution)
+        self._process_direct_orders()
+
         # Execute trading cycle
         try:
             # Import worker run_once
@@ -245,6 +248,73 @@ class ExecutionManager:
             self.agent_state = 'ERROR'
             self.last_error = str(e)
             log.error(f"Error executing trading worker tick: {e}")
+
+    def _process_direct_orders(self) -> None:
+        """Executes any pending Direct DMA orders queued by the Cloud API from this whitelisted laptop."""
+        import json
+        import os
+        try:
+            from sqlalchemy import select
+            from app.db import SessionLocal, Command, Record
+            from app.market_feed import get_active_kite_adapter
+        except ImportError:
+            return
+
+        try:
+            with SessionLocal() as db:
+                cmds = list(
+                    db.scalars(
+                        select(Command)
+                        .where(Command.kind == 'direct_order', Command.done == False)  # noqa: E712
+                    )
+                )
+                for cmd in cmds:
+                    cmd.done = True
+                    db.flush()
+                    req_rec = db.scalar(
+                        select(Record)
+                        .where(Record.user_id == cmd.user_id, Record.session_id == cmd.session_id, Record.kind == 'direct_order_req')
+                        .limit(1)
+                    )
+                    if not req_rec:
+                        db.add(Record(
+                            user_id=cmd.user_id,
+                            session_id=cmd.session_id,
+                            kind='direct_order_res',
+                            payload=json.dumps({'ok': False, 'error': 'Missing direct order request payload'}),
+                        ))
+                        continue
+                    try:
+                        order_params = json.loads(req_rec.payload or '{}')
+                        whitelisted_ip = os.getenv('AGENT_WHITELISTED_IP')
+                        current_ip = os.getenv('AGENT_PUBLIC_IP')
+                        if whitelisted_ip and current_ip != whitelisted_ip:
+                            raise RuntimeError(
+                                f"Outbound public IPv4 mismatch (detected={current_ip or 'Unknown'}, whitelisted={whitelisted_ip})."
+                            )
+                        adapter, conn = get_active_kite_adapter(db, cmd.user_id)
+                        if not adapter or not conn:
+                            raise RuntimeError('Active Zerodha Kite session expired or not connected.')
+                        resp = adapter.place_order(**order_params)
+                        order_id = str(resp.get('order_id') if isinstance(resp, dict) else resp or '')
+                        db.add(Record(
+                            user_id=cmd.user_id,
+                            session_id=cmd.session_id,
+                            kind='direct_order_res',
+                            payload=json.dumps({'ok': True, 'order_id': order_id}),
+                        ))
+                    except Exception as oe:
+                        log.warning(f"Direct DMA order failed on local agent: {oe}")
+                        db.add(Record(
+                            user_id=cmd.user_id,
+                            session_id=cmd.session_id,
+                            kind='direct_order_res',
+                            payload=json.dumps({'ok': False, 'error': str(oe)}),
+                        ))
+                if cmds:
+                    db.commit()
+        except Exception as e:
+            log.warning(f"Error processing direct orders: {e}")
 
     def _run_startup_recovery(self) -> None:
         """Executes broker recovery on startup."""
