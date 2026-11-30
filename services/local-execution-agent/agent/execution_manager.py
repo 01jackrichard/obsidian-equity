@@ -141,18 +141,22 @@ class ExecutionManager:
         self.heartbeat.start()
 
         # 2. Setup WebSocket feed only if a real BrokerConnection access_token exists
-        if self.config.use_websocket and self.config.kite_api_key:
+        if self.config.use_websocket:
             try:
                 from app.db import SessionLocal, BrokerConnection
                 from app.brokers import decrypt
+                from app.market_feed import get_kite_app_config
                 from sqlalchemy import select
                 access_token = None
+                ws_api_key = self.config.kite_api_key
                 with SessionLocal() as db:
                     conn = db.scalar(select(BrokerConnection).limit(1))
                     if conn and conn.encrypted_token:
                         access_token = decrypt(conn.encrypted_token)
-                if access_token:
-                    self.ws_feed = KiteWebSocketFeed(self.config.kite_api_key, access_token)
+                        if not ws_api_key:
+                            ws_api_key = (get_kite_app_config(db, conn.user_id) or {}).get('api_key')
+                if access_token and ws_api_key:
+                    self.ws_feed = KiteWebSocketFeed(ws_api_key, access_token)
                     self.ws_feed.start()
                     try:
                         from app.market_feed import set_websocket_feed
@@ -286,6 +290,12 @@ class ExecutionManager:
                         continue
                     try:
                         order_params = json.loads(req_rec.payload or '{}')
+                        created_at = order_params.pop('created_at', None)
+                        if created_at:
+                            from datetime import datetime, timezone
+                            age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(created_at)).total_seconds()
+                            if age_sec > 20.0:
+                                raise RuntimeError('Direct order request expired (>20s). Please submit again.')
                         whitelisted_ip = os.getenv('AGENT_WHITELISTED_IP')
                         current_ip = os.getenv('AGENT_PUBLIC_IP')
                         if whitelisted_ip and current_ip != whitelisted_ip:

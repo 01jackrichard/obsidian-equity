@@ -484,8 +484,9 @@ def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer)
                     'No active Local Execution Agent is running. Start your Local Execution Agent on your whitelisted IP to place live Zerodha orders.',
                 )
             cmd_id = uid()
+            req_payload = {**order_params, 'created_at': now()}
             db.add(Command(user_id=user.id, session_id=cmd_id, kind='direct_order', key=f'direct-order:{cmd_id}', done=False))
-            db.add(Record(user_id=user.id, session_id=cmd_id, kind='direct_order_req', payload=json.dumps(order_params)))
+            db.add(Record(user_id=user.id, session_id=cmd_id, kind='direct_order_req', payload=json.dumps(req_payload)))
             db.commit()
 
             deadline = time.monotonic() + 12.0

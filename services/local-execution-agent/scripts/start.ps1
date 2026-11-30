@@ -8,6 +8,7 @@ $AgentDir = Split-Path -Parent $ScriptDir
 Set-Location $AgentDir
 
 $PidFile = Join-Path $AgentDir "agent.pid"
+New-Item -ItemType Directory -Force -Path (Join-Path $AgentDir "logs") | Out-Null
 $StdoutLog = Join-Path $AgentDir "logs\agent_stdout.log"
 $StderrLog = Join-Path $AgentDir "logs\agent_stderr.log"
 
