@@ -278,3 +278,68 @@ def test_direct_dma_order_routes_through_local_agent(logged, client, database, m
 
     assert res_ok.status_code == 200, res_ok.text
     assert res_ok.json()['order_id'] == 'ZERODHA-LOCAL-12345'
+
+
+def test_kill_switch_cancels_orders_and_squares_off_broker_positions(logged, client, database, monkeypatch):
+    """Kill switch halts zero-qty sessions and routes broker order cancel + square-off through active local agent."""
+    from unittest.mock import patch
+    from agent.bootstrap import AgentConfig
+    from agent.execution_manager import ExecutionManager
+    import tempfile, threading, time
+
+    monkeypatch.setattr(settings, 'live_trading_enabled', True)
+    enr = logged.post('/api/agent/enrollments', json={'device_name': 'Kill-Node'}).json()
+    reg = client.post('/api/agent/register', json={
+        'pairing_token': enr['enrollment_token'],
+        'device_id': 'kill-node-1',
+        'device_name': 'Kill-Node',
+        'public_ip': '136.185.14.223',
+    }).json()
+    tok = reg['agent_token']
+    assert client.post('/api/agent/lease/acquire', json={'device_id': 'kill-node-1'}, headers={'X-Agent-Token': tok}).json()['acquired']
+
+    cancelled_ids = []
+    placed_exits = []
+
+    class FakeAdapter:
+        def orders(self):
+            return [{'order_id': 'ORD-OPEN-1', 'status': 'OPEN', 'variety': 'regular'}]
+        def cancel_order(self, **kw):
+            cancelled_ids.append(kw['order_id'])
+            return {'order_id': kw['order_id']}
+        def positions(self):
+            return {'net': [{'exchange': 'NSE', 'tradingsymbol': 'RELIANCE', 'quantity': 5, 'product': 'MIS'}]}
+        def place_order(self, **kw):
+            placed_exits.append(kw)
+            return {'order_id': 'EXIT-ORD-1'}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = AgentConfig(
+            base_dir=Path(tmp),
+            config_dir=Path(tmp),
+            logs_dir=Path(tmp),
+            device_id='kill-node-1',
+            device_name='Kill-Node',
+            api_origin='https://web-production-dd552f1c.up.railway.app',
+            agent_token=tok,
+        )
+        mgr = ExecutionManager(cfg)
+
+        def run_agent_once():
+            time.sleep(0.3)
+            with patch('app.db.SessionLocal', database), \
+                 patch('app.market_feed.get_active_kite_adapter', return_value=(FakeAdapter(), True)):
+                mgr._process_kill_switch_broker()
+
+        t = threading.Thread(target=run_agent_once, daemon=True)
+        t.start()
+        res = logged.post('/api/positions/square-off-all')
+        t.join(timeout=3)
+
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data['broker_cancelled'] == 1
+    assert data['broker_squared_off'] == 1
+    assert cancelled_ids == ['ORD-OPEN-1']
+    assert placed_exits[0]['transaction_type'] == 'SELL'
+    assert placed_exits[0]['quantity'] == 5

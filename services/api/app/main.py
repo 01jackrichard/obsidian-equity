@@ -270,16 +270,11 @@ def stop(session_id: str,user=Depends(writer),db=Depends(get_db)):
         s.state = 'STOPPED'
         data['closed_at'] = now()
         data['outcome'] = 'STOPPED'
-    elif s.state == 'ENTRY_PAUSED' and qty == 0:
+    elif s.state in {'ACTIVE', 'ENTRY_PAUSED', 'EXITING', 'RECONCILING'} and qty == 0 and entered == 0:
         s.state = 'COMPLETED'
         data['closed_at'] = now()
         data['outcome'] = 'CANCELLED'
         data['protective_action'] = data.get('protective_action') or 'USER_DISMISSED'
-    elif s.state == 'ACTIVE' and qty == 0 and entered == 0:
-        s.state = 'COMPLETED'
-        data['closed_at'] = now()
-        data['outcome'] = 'CANCELLED'
-        data['protective_action'] = 'USER_DISMISSED'
     else:
         s.state = 'EXITING'
     s.data=json.dumps(data)
@@ -576,9 +571,11 @@ app.include_router(agent_router)
 def emergency_kill_switch_all(user=Depends(writer), db=Depends(get_db)):
     """Instant Panic Kill-Switch:
     Immediately halts all active, scheduled, and validating sessions.
-    Transitions active sessions to EXITING for immediate market square-off.
-    Cancels all pending orders and blocks all new entries."""
+    Closes zero-quantity sessions immediately, transitions open-quantity sessions to EXITING,
+    and routes broker-level order cancellation + position square-off to the active Local Execution Agent."""
     from .worker import TERMINAL
+    from .agent_api import _get_registered_devices, _get_active_lease
+
     sessions = list(db.scalars(
         select(TradingSession)
         .where(TradingSession.user_id == user.id, TradingSession.state.not_in(TERMINAL))
@@ -591,19 +588,76 @@ def emergency_kill_switch_all(user=Depends(writer), db=Depends(get_db)):
         data['emergency'] = True
         data['entry_cancelled'] = True
         data['protective_action'] = 'EMERGENCY_KILL_SWITCH'
-        session.data = json.dumps(data)
+        qty = int(data.get('quantity', 0) or 0)
+        entered = int(data.get('entered', 0) or 0)
         if session.state in {'DRAFT', 'VALIDATING', 'READY', 'SCHEDULED'}:
             session.state = 'STOPPED'
+            data['closed_at'] = now()
+            data['outcome'] = 'STOPPED'
             halted += 1
-        elif session.state in {'ACTIVE', 'ENTRY_PAUSED'}:
+        elif qty == 0 and entered == 0:
+            session.state = 'COMPLETED'
+            data['closed_at'] = now()
+            data['outcome'] = 'CANCELLED'
+            halted += 1
+        else:
             session.state = 'EXITING'
             exiting += 1
+        session.data = json.dumps(data)
         audit(db, user.id, 'EMERGENCY_KILL_SWITCH_TRIGGERED', {'session_id': session.id, 'state': session.state}, session.id)
     db.commit()
+
+    broker_summary = ''
+    broker_squared_off = 0
+    broker_cancelled = 0
+    registered_devices = {
+        did: d for did, d in _get_registered_devices(db, user.id).items()
+        if d.get('status') != 'REVOKED'
+    }
+    if registered_devices and settings.live_trading_enabled:
+        lease = _get_active_lease(db, user_id=user.id)
+        if lease.get('active_device_id'):
+            cmd_id = uid()
+            db.add(Command(user_id=user.id, session_id=cmd_id, kind='kill_switch_broker', key=f'kill-switch:{cmd_id}', done=False))
+            db.add(Record(user_id=user.id, session_id=cmd_id, kind='kill_switch_req', payload=json.dumps({'created_at': now()})))
+            db.commit()
+
+            deadline = time.monotonic() + 10.0
+            res_payload = None
+            while time.monotonic() < deadline:
+                db.expire_all()
+                res_rec = db.scalar(
+                    select(Record)
+                    .where(Record.user_id == user.id, Record.session_id == cmd_id, Record.kind == 'kill_switch_res')
+                    .limit(1)
+                )
+                if res_rec:
+                    res_payload = json.loads(res_rec.payload or '{}')
+                    break
+                time.sleep(0.25)
+
+            if res_payload and res_payload.get('ok'):
+                broker_cancelled = int(res_payload.get('cancelled_orders', 0) or 0)
+                broker_squared_off = len(res_payload.get('squared_off') or [])
+                broker_summary = f' Broker: {broker_cancelled} order(s) cancelled, {broker_squared_off} position(s) squared off.'
+                if res_payload.get('errors'):
+                    broker_summary += f" Errors: {'; '.join(res_payload['errors'][:2])}"
+            elif res_payload and not res_payload.get('ok'):
+                broker_summary = f" Broker square-off error: {res_payload.get('error')}"
+            else:
+                broker_summary = ' Local Execution Agent did not confirm broker square-off within 10s.'
+        else:
+            broker_summary = ' No active Local Execution Agent running — start your laptop agent to square off live Zerodha positions.'
+
     return {
         'total': len(sessions),
         'halted': halted,
         'exiting': exiting,
-        'requested': len(sessions),
-        'message': f'Exit requested via emergency kill switch for {len(sessions)} session(s): {halted} halted immediately, {exiting} actively exiting at market.'
+        'requested': len(sessions) + broker_squared_off,
+        'broker_cancelled': broker_cancelled,
+        'broker_squared_off': broker_squared_off,
+        'message': (
+            f'Exit requested via emergency kill switch for {len(sessions)} session(s): '
+            f'{halted} halted immediately, {exiting} actively exiting at market.{broker_summary}'
+        ),
     }
