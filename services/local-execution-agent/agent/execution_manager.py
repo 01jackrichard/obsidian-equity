@@ -3,6 +3,7 @@ import sys
 import time
 import signal
 import logging
+import threading
 from typing import Optional, Dict, Any
 
 from .bootstrap import AgentConfig
@@ -31,6 +32,7 @@ class ExecutionManager:
         self.agent_state = 'STOPPED'
         self.last_error: Optional[str] = None
         self._saw_active_session = False
+        self.recovery_ready = False
         self.fencing_token = 0
         self.lease_expires_at = 0.0
         self.last_lease_attempt = 0.0
@@ -42,6 +44,9 @@ class ExecutionManager:
         self.start_time = 0.0
         self.last_ip_check_at = 0.0
         self.current_public_ip: Optional[str] = None
+        self.last_tick_ms: float = 0.0
+        self._wake_event = threading.Event()
+        self._last_ws_wake = 0.0
         
         # Optional WebSocket feed & GTT manager
         self.ws_feed: Optional[KiteWebSocketFeed] = None
@@ -83,6 +88,7 @@ class ExecutionManager:
             'active_sessions_count': self.active_sessions_count,
             'broker_connected': bool(self.ws_feed and self.ws_feed.is_connected),
             'use_websocket': self.config.use_websocket,
+            'last_tick_ms': round(self.last_tick_ms, 2),
             'critical_error': self.last_error,
             'ip_mismatch': bool(
                 self.config.whitelisted_public_ip
@@ -143,20 +149,33 @@ class ExecutionManager:
         # 2. Setup WebSocket feed only if a real BrokerConnection access_token exists
         if self.config.use_websocket:
             try:
-                from app.db import SessionLocal, BrokerConnection
+                from app.db import SessionLocal, BrokerConnection, Record
+                import json
                 from app.brokers import decrypt
                 from app.market_feed import get_kite_app_config
                 from sqlalchemy import select
                 access_token = None
+                broker_account = None
                 ws_api_key = self.config.kite_api_key
                 with SessionLocal() as db:
-                    conn = db.scalar(select(BrokerConnection).limit(1))
+                    owner_id = None
+                    for device_record in db.scalars(select(Record).where(Record.kind == 'execution_device')):
+                        if json.loads(device_record.payload).get('device_id') == self.config.device_id:
+                            owner_id = device_record.user_id
+                            break
+                    conn = db.get(BrokerConnection, owner_id) if owner_id else None
                     if conn and conn.encrypted_token:
+                        broker_account = conn.account
                         access_token = decrypt(conn.encrypted_token)
                         if not ws_api_key:
                             ws_api_key = (get_kite_app_config(db, conn.user_id) or {}).get('api_key')
                 if access_token and ws_api_key:
-                    self.ws_feed = KiteWebSocketFeed(ws_api_key, access_token)
+                    from app.order_intents import ingest_order_event
+                    def _on_order_event(event):
+                        ingest_order_event(broker_account, event)
+                        self._wake_event.set()
+                    self.ws_feed = KiteWebSocketFeed(ws_api_key, access_token,
+                        on_order_update=_on_order_event)
                     self.ws_feed.start()
                     try:
                         from app.market_feed import set_websocket_feed
@@ -178,13 +197,21 @@ class ExecutionManager:
         # 5. Enter main execution loop
         log.info("Entering main execution loop...")
         while self.is_running:
+            cycle_started = time.monotonic()
             try:
                 self._execute_tick()
             except Exception as e:
                 log.exception(f"Unexpected error in execution tick: {e}")
                 self.failed_ticks += 1
 
-            time.sleep(self.config.poll_interval_seconds)
+            # Processing time already counts toward the polling interval.
+            # Never add another full interval after a slow network/DB cycle.
+            elapsed = time.monotonic() - cycle_started
+            self.last_tick_ms = elapsed * 1000.0
+            remaining = self.config.poll_interval_seconds - elapsed
+            if self.is_running and remaining > 0:
+                self._wake_event.wait(timeout=remaining)
+            self._wake_event.clear()
 
         self._shutdown()
 
@@ -199,6 +226,12 @@ class ExecutionManager:
             return
 
         self.agent_state = 'ACTIVE'
+
+        if not self.recovery_ready:
+            self._run_startup_recovery()
+            if not self.recovery_ready:
+                self.agent_state = 'RECOVERING'
+                return
 
         # Periodic fail-closed public IPv4 verification against Kite whitelist
         now = time.time()
@@ -217,27 +250,32 @@ class ExecutionManager:
                     f"whitelisted={self.config.whitelisted_public_ip}). Live broker orders blocked."
                 )
 
-        # Execute queued Direct DMA orders (from dashboard Instant Live Order Execution)
-        self._process_direct_orders()
-
         # Execute trading cycle
         try:
             # Import worker run_once
             from app.worker import run_once, TERMINAL
             from app.db import SessionLocal, TradingSession
             from sqlalchemy import select, func
+            # Apply stop requests before evaluating positions. A queue of new
+            # dashboard orders must not delay existing-position stop losses.
+            self._process_kill_switch_broker()
             ran = run_once(recover=False)
             if ran:
                 self.successful_ticks += 1
-            self._process_kill_switch_broker()
+            self._process_direct_orders()
             with SessionLocal() as db:
                 active_cnt = int(
                     db.scalar(
                         select(func.count(TradingSession.id))
-                        .where(TradingSession.state.not_in(TERMINAL))
+                        .where(TradingSession.state.not_in({'COMPLETED', 'STOPPED', 'FAILED'}))
                     ) or 0
                 )
                 self.active_sessions_count = active_cnt
+                manual_count = int(db.scalar(select(func.count(TradingSession.id)).where(
+                    TradingSession.state == 'MANUAL_INTERVENTION_REQUIRED')) or 0)
+                if manual_count:
+                    self.agent_state = 'ATTENTION_REQUIRED'
+                    self.last_error = 'Manual reconciliation required; unresolved sessions remain active'
                 if active_cnt > 0:
                     self._saw_active_session = True
                 elif self._saw_active_session and active_cnt == 0:
@@ -260,8 +298,12 @@ class ExecutionManager:
         import os
         try:
             from sqlalchemy import select
-            from app.db import SessionLocal, Command, Record
+            from app.db import SessionLocal, Command, Record, BrokerConnection
             from app.market_feed import get_active_kite_adapter
+            from app.order_intents import submit_once
+            from app.worker import _verify_execution_ownership
+            from app.config import settings
+            from app.brokers import BrokerTransportAmbiguous
         except ImportError:
             return
 
@@ -271,9 +313,14 @@ class ExecutionManager:
                     db.scalars(
                         select(Command)
                         .where(Command.kind == 'direct_order', Command.done == False)  # noqa: E712
+                        .with_for_update(skip_locked=True)
                     )
                 )
                 for cmd in cmds:
+                    allowed, _ = _verify_execution_ownership(db, for_live_broker=True,
+                        user_id=cmd.user_id, device_id=self.config.device_id, fencing_token=self.fencing_token)
+                    if not allowed:
+                        continue
                     cmd.done = True
                     db.flush()
                     req_rec = db.scalar(
@@ -292,11 +339,7 @@ class ExecutionManager:
                     try:
                         order_params = json.loads(req_rec.payload or '{}')
                         created_at = order_params.pop('created_at', None)
-                        if created_at:
-                            from datetime import datetime, timezone
-                            age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(created_at)).total_seconds()
-                            if age_sec > 20.0:
-                                raise RuntimeError('Direct order request expired (>20s). Please submit again.')
+                        order_params.pop('request_fingerprint', None)
                         whitelisted_ip = os.getenv('AGENT_WHITELISTED_IP')
                         current_ip = os.getenv('AGENT_PUBLIC_IP')
                         if whitelisted_ip and current_ip != whitelisted_ip:
@@ -306,8 +349,21 @@ class ExecutionManager:
                         adapter, conn = get_active_kite_adapter(db, cmd.user_id)
                         if not adapter or not conn:
                             raise RuntimeError('Active Zerodha Kite session expired or not connected.')
-                        resp = adapter.place_order(**order_params)
-                        order_id = str(resp.get('order_id') if isinstance(resp, dict) else resp or '')
+                        def assert_owner():
+                            if not settings.live_trading_enabled:
+                                raise PermissionError('New live entries are disabled')
+                            from datetime import datetime, timezone
+                            if not created_at or (datetime.now(timezone.utc) - datetime.fromisoformat(created_at)).total_seconds() > 20:
+                                raise PermissionError('Direct order expired before submission')
+                            ok, reason = _verify_execution_ownership(db, for_live_broker=True,
+                                user_id=cmd.user_id, device_id=self.config.device_id, fencing_token=self.fencing_token)
+                            if not ok:
+                                raise PermissionError(reason)
+                        connection = db.get(BrokerConnection, cmd.user_id)
+                        order_id = submit_once(adapter,
+                            account=connection.account if connection else cmd.user_id,
+                            user_id=cmd.user_id, session_id=cmd.session_id,
+                            signal_id=f'direct:{cmd.session_id}', order=order_params, assert_owner=assert_owner)
                         db.add(Record(
                             user_id=cmd.user_id,
                             session_id=cmd.session_id,
@@ -320,7 +376,8 @@ class ExecutionManager:
                             user_id=cmd.user_id,
                             session_id=cmd.session_id,
                             kind='direct_order_res',
-                            payload=json.dumps({'ok': False, 'error': str(oe)}),
+                            payload=json.dumps({'ok': False, 'error': str(oe),
+                                'state': 'SUBMISSION_UNKNOWN' if isinstance(oe, BrokerTransportAmbiguous) else 'FAILED'}),
                         ))
                 if cmds:
                     db.commit()
@@ -328,161 +385,104 @@ class ExecutionManager:
             log.warning(f"Error processing direct orders: {e}")
 
     def _process_kill_switch_broker(self) -> None:
-        """Cancels open Zerodha orders and squares off any remaining open broker positions on kill switch."""
+        """Request strategy-owned exits; never cancel or flatten unfamiliar broker exposure.
+
+        The shared worker owns cancellation, protection races, and confirmed exits.
+        Legacy kill-switch commands cannot bypass that lifecycle.
+        """
         import json
-        import os
-        from decimal import Decimal
-        try:
-            from sqlalchemy import select
-            from app.db import SessionLocal, Command, Record, TradingSession
-            from app.market_feed import get_active_kite_adapter
-        except ImportError:
-            return
-
-        try:
-            with SessionLocal() as db:
-                cmds = list(
-                    db.scalars(
-                        select(Command)
-                        .where(Command.kind == 'kill_switch_broker', Command.done == False)  # noqa: E712
-                    )
-                )
-                for cmd in cmds:
-                    cmd.done = True
-                    db.flush()
-                    try:
-                        whitelisted_ip = os.getenv('AGENT_WHITELISTED_IP')
-                        current_ip = os.getenv('AGENT_PUBLIC_IP')
-                        if whitelisted_ip and current_ip != whitelisted_ip:
-                            raise RuntimeError(
-                                f"Outbound public IPv4 mismatch (detected={current_ip or 'Unknown'}, whitelisted={whitelisted_ip})."
-                            )
-                        adapter, conn = get_active_kite_adapter(db, cmd.user_id)
-                        if not adapter or not conn:
-                            raise RuntimeError('Active Zerodha Kite session expired or not connected.')
-
-                        cancelled = 0
-                        for o in (adapter.orders() or []):
-                            st = str(o.get('status', '')).upper()
-                            if st in {'OPEN', 'TRIGGER PENDING', 'PUT ORDER REQ RECEIVED', 'VALIDATION PENDING', 'OPEN PENDING', 'MODIFY PENDING'}:
-                                try:
-                                    adapter.cancel_order(
-                                        live_confirmed=True,
-                                        variety=o.get('variety') or 'regular',
-                                        order_id=str(o.get('order_id')),
-                                    )
-                                    cancelled += 1
-                                except Exception as ce:
-                                    log.warning(f"Kill-switch cancel_order failed for {o.get('order_id')}: {ce}")
-
-                        # Avoid double-exiting symbols currently being exited by a TradingSession
-                        exiting_syms = set()
-                        for s in db.scalars(
-                            select(TradingSession).where(
-                                TradingSession.user_id == cmd.user_id,
-                                TradingSession.state.in_(['EXITING', 'RECONCILING']),
-                            )
-                        ):
-                            try:
-                                scfg = json.loads(s.snapshot or '{}')
-                                if scfg.get('symbol'):
-                                    exiting_syms.add(str(scfg['symbol']).upper())
-                            except Exception:
-                                pass
-
-                        squared_off = []
-                        errors = []
-                        pos_data = adapter.positions() or {}
-                        net_positions = pos_data.get('net', []) if isinstance(pos_data, dict) else []
-                        for pos in net_positions:
-                            qty = int(pos.get('quantity', 0) or 0)
-                            if qty == 0:
-                                continue
-                            exch = str(pos.get('exchange') or 'NSE').upper()
-                            tsym = str(pos.get('tradingsymbol') or '').upper()
-                            if not tsym or tsym in exiting_syms:
-                                continue
-                            side = 'SELL' if qty > 0 else 'BUY'
-                            abs_qty = abs(qty)
-                            product = str(pos.get('product') or 'MIS').upper()
-                            is_opt = exch in {'NFO', 'BFO', 'MCX'} and tsym.endswith(('CE', 'PE'))
-                            order_kw = {
-                                'live_confirmed': True,
-                                'variety': 'regular',
-                                'exchange': exch,
-                                'tradingsymbol': tsym,
-                                'transaction_type': side,
-                                'quantity': abs_qty,
-                                'product': product,
-                                'validity': 'DAY',
-                                'tag': 'OEKILLSW',
-                            }
-                            try:
-                                if is_opt:
-                                    tick = Decimal('0.05')
-                                    q_res = adapter.ltp([f"{exch}:{tsym}"]) or {}
-                                    ltp_raw = (q_res.get(f"{exch}:{tsym}") or {}).get('last_price') or pos.get('last_price') or 0
-                                    ltp_val = Decimal(str(ltp_raw))
-                                    if ltp_val <= 0:
-                                        raise RuntimeError(f"Cannot determine LTP for option {tsym}")
-                                    buf = max(Decimal('2.0'), ltp_val * Decimal('0.05'))
-                                    lim = (ltp_val + buf) if side == 'BUY' else max(tick, ltp_val - buf)
-                                    lim = (lim / tick).quantize(Decimal('1')) * tick
-                                    order_kw['order_type'] = 'LIMIT'
-                                    order_kw['price'] = str(lim)
-                                else:
-                                    order_kw['order_type'] = 'MARKET'
-                                    order_kw['market_protection'] = '-1'
-                                resp = adapter.place_order(**order_kw)
-                                squared_off.append({
-                                    'tradingsymbol': tsym,
-                                    'exchange': exch,
-                                    'side': side,
-                                    'quantity': abs_qty,
-                                    'order_id': str(resp.get('order_id') if isinstance(resp, dict) else resp or ''),
-                                })
-                            except Exception as pe:
-                                errors.append(f"{tsym}: {pe}")
-
-                        db.add(Record(
-                            user_id=cmd.user_id,
-                            session_id=cmd.session_id,
-                            kind='kill_switch_res',
-                            payload=json.dumps({
-                                'ok': True,
-                                'cancelled_orders': cancelled,
-                                'squared_off': squared_off,
-                                'errors': errors,
-                            }),
-                        ))
-                    except Exception as ke:
-                        db.add(Record(
-                            user_id=cmd.user_id,
-                            session_id=cmd.session_id,
-                            kind='kill_switch_res',
-                            payload=json.dumps({'ok': False, 'error': str(ke)}),
-                        ))
-                if cmds:
-                    db.commit()
-        except Exception as e:
-            log.warning(f"Error processing kill-switch broker orders: {e}")
+        from sqlalchemy import select
+        from app.db import SessionLocal, Command, Record, TradingSession
+        from app.worker import TERMINAL, _verify_execution_ownership
+        with SessionLocal.begin() as db:
+            commands = list(db.scalars(select(Command).where(
+                Command.kind == 'kill_switch_broker', Command.done == False
+            ).with_for_update(skip_locked=True)))
+            for command in commands:
+                allowed, reason = _verify_execution_ownership(db, for_live_broker=True,
+                    user_id=command.user_id, device_id=self.config.device_id,
+                    fencing_token=self.fencing_token)
+                if not allowed:
+                    continue
+                requested = 0
+                for session in db.scalars(select(TradingSession).where(
+                    TradingSession.user_id == command.user_id,
+                    TradingSession.state.not_in(TERMINAL)
+                ).with_for_update()):
+                    data = json.loads(session.data or '{}')
+                    data['emergency'] = True
+                    data['entry_cancelled'] = True
+                    data['protective_action'] = 'EMERGENCY_KILL_SWITCH'
+                    session.data = json.dumps(data)
+                    requested += 1
+                command.done = True
+                db.add(Record(user_id=command.user_id, session_id=command.session_id,
+                    kind='kill_switch_res', payload=json.dumps({
+                        'ok': True, 'cancelled_orders': 0, 'squared_off': [],
+                        'requested_sessions': requested,
+                        'errors': [],
+                        'message': 'Strategy exits requested; manual broker positions and orders were not changed',
+                    })))
 
     def _run_startup_recovery(self) -> None:
         """Executes broker recovery on startup."""
         log.info("Running broker crash-recovery and order reconciliation check...")
         try:
-            from app.db import SessionLocal
-            from app.worker import run_once
+            if not self._ensure_lease():
+                return
+            import json
+            from sqlalchemy import select
+            from app.db import SessionLocal, TradingSession, Record, BrokerConnection
+            from app.worker import run_once, _verify_execution_ownership
+            from app.market_feed import get_active_kite_adapter
+            from app.order_intents import recover_pending
+            with SessionLocal.begin() as db:
+                sessions = list(db.scalars(select(TradingSession).where(
+                    TradingSession.state.not_in({'COMPLETED', 'STOPPED', 'FAILED'})
+                ).with_for_update()))
+                for user_id in {session.user_id for session in sessions}:
+                    allowed, _ = _verify_execution_ownership(db, for_live_broker=True,
+                        user_id=user_id, device_id=self.config.device_id, fencing_token=self.fencing_token)
+                    if not allowed:
+                        continue
+                    adapter, _ = get_active_kite_adapter(db, user_id)
+                    connection = db.get(BrokerConnection, user_id)
+                    if not adapter or not connection:
+                        continue
+                    owned_sessions = {session.id: session for session in sessions if session.user_id == user_id}
+                    for result in recover_pending(adapter, connection.account, list(owned_sessions)):
+                        session = owned_sessions[result['session_id']]
+                        data = json.loads(session.data or '{}')
+                        if not result['resolved']:
+                            data['entry_cancelled'] = True
+                            data['protective_action'] = 'SUBMISSION_RECONCILIATION_REQUIRED'
+                        elif result['signal_id'].startswith('strategy:'):
+                            is_entry = result['signal_id'].endswith('E')
+                            known_id = data.get('broker_order_id' if is_entry else 'exit_order_id')
+                            if known_id != result['order_id']:
+                                key = 'active_entry_order' if is_entry else 'active_exit_order'
+                                if not data.get(key):
+                                    data[key] = {'order_id': result['order_id'],
+                                        'tag': result['signal_id'].rsplit(':', 1)[-1],
+                                        'requested_quantity': result['request']['quantity'],
+                                        'filled_quantity': int(data.get('entered', 0)) if is_entry else 0}
+                        session.data = json.dumps(data)
+                        db.add(Record(user_id=user_id, session_id=session.id, kind='reconciliation',
+                            payload=json.dumps({'event': 'ORDER_INTENT_RECOVERY',
+                                'resolved': result['resolved'], 'order_id': result.get('order_id')})))
             # Run one recovery cycle with recover=True
-            run_once(recover=True)
+            self.recovery_ready = bool(run_once(recover=True))
             log.info("Initial worker recovery step complete")
         except Exception as e:
+            self.recovery_ready = False
+            self.last_error = 'Startup reconciliation failed; new execution withheld'
             log.warning(f"Startup recovery encountered issue: {e}")
 
     def stop(self) -> None:
         """Signals the execution loop to terminate."""
         self.agent_state = 'STOPPING'
         self.is_running = False
+        self._wake_event.set()
 
     def _shutdown(self) -> None:
         """Performs clean shutdown and releases cloud execution lease."""

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   Link2,
   Unlink,
@@ -89,6 +89,8 @@ export default function ZerodhaPage() {
   const [orderPrice, setOrderPrice] = useState('');
   const [confirmLiveOrder, setConfirmLiveOrder] = useState(false);
   const [placingOrder, setPlacingOrder] = useState(false);
+  const orderAttempt = useRef<{ payload: string; key: string } | null>(null);
+  const orderRequestInFlight = useRef(false);
   const [orderSuccessMsg, setOrderSuccessMsg] = useState('');
   const [orderErrorMsg, setOrderErrorMsg] = useState('');
 
@@ -338,13 +340,13 @@ export default function ZerodhaPage() {
       setOrderErrorMsg('Please enter a valid positive quantity.');
       return;
     }
+    if (orderRequestInFlight.current) return;
+    orderRequestInFlight.current = true;
     setPlacingOrder(true);
     setOrderErrorMsg('');
     setOrderSuccessMsg('');
     try {
-      const res = await api<{ success: boolean; order_id: string; message: string }>('/broker/order', {
-        method: 'POST',
-        body: JSON.stringify({
+      const payload = JSON.stringify({
           exchange: orderExchange,
           tradingsymbol: cleanSym,
           transaction_type: orderSide,
@@ -353,14 +355,24 @@ export default function ZerodhaPage() {
           order_type: orderType,
           price: orderType === 'LIMIT' && orderPrice ? orderPrice.trim() : null,
           confirm_live: true,
-        }),
+        });
+      if (orderAttempt.current && orderAttempt.current.payload !== payload) {
+        throw new Error('The prior order outcome is unresolved. Check its broker status before changing this request.');
+      }
+      orderAttempt.current ??= { payload, key: crypto.randomUUID() };
+      const res = await api<{ success: boolean; order_id: string; message: string }>('/broker/order', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': orderAttempt.current.key },
+        body: payload,
       });
+      orderAttempt.current = null;
       setOrderSuccessMsg(res.message || `Order #${res.order_id} placed successfully!`);
       setConfirmLiveOrder(false);
       void fetchConnectedResources();
     } catch (err) {
       setOrderErrorMsg(err instanceof Error ? err.message : 'Failed to place live order on Zerodha');
     } finally {
+      orderRequestInFlight.current = false;
       setPlacingOrder(false);
     }
   };

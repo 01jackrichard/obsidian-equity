@@ -44,8 +44,8 @@ def test_direct_order_equity_not_misclassified_as_option_and_limit_requires_pric
         'order_type': 'MARKET',
         'confirm_live': True,
     })
-    assert res.status_code == 200, res.text
-    assert placed_orders[-1]['order_type'] == 'MARKET'
+    assert res.status_code == 409, res.text
+    assert placed_orders == []  # The API cannot bypass the authoritative local owner.
 
     # 2. LIMIT without price must fail with 400 (not fall back to MARKET)
     bad_limit = logged.post('/api/broker/order', json={
@@ -101,6 +101,8 @@ def test_exiting_cancels_pending_entry_with_live_confirmed_and_syncs_fills(datab
 
         def order_history(self, order_id):
             if order_id == 'ENTRY-1':
+                if not cancel_calls:
+                    return [{'status': 'OPEN', 'filled_quantity': 5, 'pending_quantity': 5, 'average_price': Decimal('100')}]
                 # Suppose 2 more shares filled (total 7) before cancel took effect
                 return [{'status': 'CANCELLED', 'filled_quantity': 7, 'average_price': Decimal('100')}]
             return [{'status': 'COMPLETE', 'filled_quantity': 7, 'average_price': Decimal('101')}]
@@ -111,9 +113,16 @@ def test_exiting_cancels_pending_entry_with_live_confirmed_and_syncs_fills(datab
         def place_order(self, **kwargs):
             return {'order_id': 'EXIT-1'}
 
+        def trades(self):
+            return [{'order_id': 'EXIT-1', 'trade_id': 'exit-fill', 'exchange': 'NSE',
+                     'tradingsymbol': 'INFY', 'transaction_type': 'SELL', 'quantity': 7}]
+
+        def positions(self):
+            return {'net': []}
+
     adapter = FakeExitAdapter()
     monkeypatch.setattr(worker, 'get_active_kite_adapter', lambda db, uid: (adapter, object()))
-    monkeypatch.setattr(worker, '_verify_execution_ownership', lambda db, for_live_broker=False: (True, 'local-leader'))
+    monkeypatch.setattr(worker, '_verify_execution_ownership', lambda db, **kwargs: (True, 'local-leader'))
     monkeypatch.setattr(worker, 'get_live_market_snapshot', lambda **kwargs: {
         'feed_ok': True,
         'price': 101.0,

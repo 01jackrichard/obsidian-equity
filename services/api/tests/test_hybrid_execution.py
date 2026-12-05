@@ -108,7 +108,7 @@ def test_multiple_concurrent_sessions_and_profit_loss_completion(logged, monkeyp
     assert sess2['data']['protective_action'] == 'MAXIMUM_LOSS'
 
 
-def test_live_mode_requires_kite_and_executes_orders_when_connected(logged, database, users, monkeypatch):
+def test_live_mode_requires_kite_and_executes_orders_when_connected(logged, database, users, monkeypatch, local_execution_owner):
     monkeypatch.setattr(settings, 'live_trading_enabled', True)
     monkeypatch.setattr(settings, 'encryption_key', Fernet.generate_key().decode())
 
@@ -151,7 +151,15 @@ def test_live_mode_requires_kite_and_executes_orders_when_connected(logged, data
 
         def order_history(self, order_id):
             price = '1300' if len(placed_orders) == 1 else '1310'
-            return [{'status': 'COMPLETE', 'average_price': price}]
+            return [{'status': 'COMPLETE', 'average_price': price,
+                     'filled_quantity': placed_orders[-1]['quantity'], 'pending_quantity': 0}]
+
+        def trades(self):
+            return [{'order_id': 'ZRD2', 'trade_id': 'exit-fill', 'exchange': 'NSE',
+                     'tradingsymbol': 'RELIANCE', 'transaction_type': 'SELL', 'quantity': 10}]
+
+        def positions(self):
+            return {'net': []}
 
     import app.worker as worker_mod
     monkeypatch.setattr(worker_mod, 'get_active_kite_adapter', lambda db, uid: (FakeKite(), True))
@@ -230,7 +238,7 @@ def test_trailing_stop_loss_locks_profit(logged, monkeypatch):
     assert Decimal(sess['data']['realized']) > 0
 
 
-def test_options_live_order_uses_marketable_limit_to_prevent_broker_rejection(logged, users, database, monkeypatch):
+def test_options_live_order_uses_marketable_limit_to_prevent_broker_rejection(logged, users, database, monkeypatch, local_execution_owner):
     import app.worker as worker_mod
     key = Fernet.generate_key().decode()
     monkeypatch.setattr(settings, 'encryption_key', key)

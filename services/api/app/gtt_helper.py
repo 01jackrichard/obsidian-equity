@@ -10,13 +10,28 @@ from typing import Optional, Dict, Any, Tuple
 log = logging.getLogger('hermes.gtt')
 
 # Exchanges supported by Zerodha GTT
-SUPPORTED_GTT_EXCHANGES = {'NSE', 'BSE', 'NFO', 'MCX'}
+SUPPORTED_GTT_EXCHANGES = {'NSE', 'BSE', 'NFO', 'BFO', 'MCX'}
 UNSUPPORTED_GTT_EXCHANGES = {'CDS', 'BCD'}
 
-# Zerodha GTT orders ONLY permit Delivery (CNC) or Normal (NRML).
+# Zerodha GTT orders ONLY permit Delivery (CNC) or Normal (NRML) (and MTF for equity delivery).
 # Intraday (MIS), Bracket (BO), and Cover (CO) orders are explicitly disallowed by Zerodha.
-SUPPORTED_GTT_PRODUCTS = {'CNC', 'NRML'}
+SUPPORTED_GTT_PRODUCTS = {'CNC', 'NRML', 'MTF'}
 UNSUPPORTED_GTT_PRODUCTS = {'MIS', 'BO', 'CO'}
+
+
+def describe_gtt_support(exchange: str, product: str) -> Tuple[bool, str]:
+    """Return (supported, reason) for Zerodha GTT eligibility."""
+    ex = (exchange or '').upper().strip()
+    prod = (product or '').upper().strip()
+    if ex in UNSUPPORTED_GTT_EXCHANGES:
+        return False, f'Exchange {ex} does not support Zerodha GTT; using software stop-loss monitoring only.'
+    if ex not in SUPPORTED_GTT_EXCHANGES:
+        return False, f'Exchange {ex or "UNKNOWN"} is not in Zerodha GTT-supported exchanges; using software stop-loss only.'
+    if prod in UNSUPPORTED_GTT_PRODUCTS:
+        return False, f'Product {prod} (intraday/bracket) does not support Zerodha GTT; using software stop-loss monitoring only.'
+    if prod not in SUPPORTED_GTT_PRODUCTS and prod != '':
+        return False, f'Product {prod} is not eligible for Zerodha GTT; using software stop-loss monitoring only.'
+    return True, f'Broker-side GTT OCO eligible for {ex}/{prod or "NRML"}.'
 
 
 def is_gtt_supported(exchange: str) -> bool:
@@ -86,9 +101,14 @@ def place_safety_gtt(
     # For a BUY position, exit is SELL. For a SELL position, exit is BUY.
     exit_type = 'SELL' if side.upper() == 'BUY' else 'BUY'
 
-    # Zerodha GTT requires trigger_values to be strictly positive and sorted ascending.
+    # Zerodha GTT requires trigger_values to be strictly positive, distinct, and sorted ascending.
     stop_val = max(0.05, round(stoploss_price, 2))
     target_val = max(0.05, round(target_price, 2))
+    if stop_val == target_val:
+        if side.upper() == 'BUY':
+            target_val = round(stop_val + 0.05, 2)
+        else:
+            stop_val = round(target_val + 0.05, 2)
     legs = sorted(
         [
             (
@@ -165,6 +185,7 @@ def cancel_or_reconcile_safety_gtt(kite_adapter, trigger_id: int) -> Tuple[str, 
         - ('CANCELLED', None): Successfully cancelled on broker; safe to place market exit order.
         - ('TRIGGERED', order_id): GTT already fired! Adopt the broker-generated order; DO NOT place a second exit order!
         - ('INACTIVE', None): Trigger already expired, rejected, or cancelled.
+        - ('UNKNOWN', None): Cancellation outcome unresolved; do not submit a competing exit.
     """
     if not trigger_id or not kite_adapter:
         return 'INACTIVE', None
@@ -184,17 +205,16 @@ def cancel_or_reconcile_safety_gtt(kite_adapter, trigger_id: int) -> Tuple[str, 
 
     # 2. Trigger is active; attempt cancellation
     cancelled = cancel_safety_gtt(kite_adapter, trigger_id)
-    if cancelled:
-        return 'CANCELLED', None
-
-    # 3. If cancellation failed, re-check if it fired in the race window
+    # Re-check even after a successful DELETE: the trigger may have fired first.
     gtt_recheck = get_gtt_trigger(kite_adapter, trigger_id)
     if gtt_recheck and str(gtt_recheck.get('status') or '').lower() == 'triggered':
         gen_oid = _extract_order_id_from_gtt(gtt_recheck)
         log.warning(f"GTT #{trigger_id} triggered during cancellation race (generated order {gen_oid}). Adopting generated order.")
         return 'TRIGGERED', gen_oid
 
-    return 'CANCELLED', None
+    if gtt_recheck and str(gtt_recheck.get('status') or '').lower() in {'cancelled', 'deleted', 'expired', 'rejected', 'disabled'}:
+        return 'CANCELLED' if cancelled else 'INACTIVE', None
+    return 'UNKNOWN', None
 
 
 def _extract_order_id_from_gtt(gtt_info: dict) -> Optional[str]:

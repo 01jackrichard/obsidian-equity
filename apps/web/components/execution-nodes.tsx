@@ -28,6 +28,9 @@ interface DeviceItem {
   status: string;
   configured_role: string;
   is_lease_holder: boolean;
+  connection_only?: boolean;
+  execution_enabled?: boolean;
+  readiness_reason?: string;
   broker_connected: boolean;
   active_sessions_count: number;
   last_heartbeat: string | null;
@@ -460,8 +463,15 @@ export default function ExecutionNodesPage() {
                         <span className="mm-status-dot" style={{ background: badgeColor }} /> {st}
                       </span>
                       <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '3px' }}>
-                        {dev.active_sessions_count} active session{dev.active_sessions_count === 1 ? '' : 's'}
+                        {dev.connection_only
+                          ? 'Connection-only monitor (no trading)'
+                          : `${dev.active_sessions_count} active session${dev.active_sessions_count === 1 ? '' : 's'}`}
                       </div>
+                      {dev.readiness_reason && (
+                        <div style={{ fontSize: '0.7rem', color: dev.execution_enabled ? '#10b981' : '#f59e0b', marginTop: '2px' }}>
+                          {dev.readiness_reason}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>

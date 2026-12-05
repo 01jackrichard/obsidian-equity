@@ -9,6 +9,58 @@ from app.db import BrokerConnection, Record, TradingSession, User
 from app.worker import run_once
 from app.brokers import BrokerTransportAmbiguous, encrypt
 
+pytestmark = pytest.mark.usefixtures('local_execution_owner')
+
+
+def test_start_price_trigger_and_tighter_stop_loss_use_quote_path(logged, database, users, monkeypatch):
+    _setup_live_env(logged, database, users, monkeypatch)
+    import app.worker as worker_mod
+    price = 99
+    submitted = []
+
+    class Broker:
+        def place_order(self, **order):
+            submitted.append(order)
+            return {'order_id': str(len(submitted))}
+
+        def order_history(self, order_id):
+            return [{'status': 'COMPLETE', 'quantity': 10, 'filled_quantity': 10,
+                     'pending_quantity': 0, 'average_price': '100' if order_id == '1' else '98'}]
+
+        def trades(self):
+            return [{'trade_id': 'exit-fill', 'order_id': '2', 'quantity': 10,
+                     'average_price': 98, 'price': 98, 'exchange': 'NSE',
+                     'tradingsymbol': 'RELIANCE', 'transaction_type': 'SELL', 'product': 'MIS'}]
+
+        def positions(self):
+            return {'net': [{'tradingsymbol': 'RELIANCE', 'exchange': 'NSE', 'product': 'MIS', 'quantity': 0}]}
+
+    broker = Broker()
+    monkeypatch.setattr(worker_mod, 'get_active_kite_adapter', lambda *args: (broker, True))
+    def snapshot(**kwargs):
+        assert kwargs['include_history'] is False
+        assert kwargs['require_broker_feed'] is True
+        return {'price': price, 'tradingsymbol': 'RELIANCE', 'source': 'ZERODHA_KITE_WS', 'feed_ok': True}
+    monkeypatch.setattr(worker_mod, 'get_live_market_snapshot', snapshot)
+    created = logged.post('/api/strategies', json=_live_cfg(
+        condition_type='PRICE_GTE', entry_rule={'operator': 'gte', 'threshold': '100'},
+        max_loss='100', per_trade_loss='15', target='500'))
+    assert created.status_code == 201, created.text
+    started = logged.post(f"/api/strategies/{created.json()['id']}/sessions",
+                          headers={'idempotency-key': 'quote-path-stop-loss-1'})
+    assert started.status_code == 201, started.text
+    run_once()
+    assert not submitted
+    price = 100
+    run_once()
+    assert len(submitted) == 1 and submitted[0]['transaction_type'] == 'BUY'
+    price = 98  # Loss 20: crosses per-trade 15 but not account/session limit 100.
+    run_once()
+    assert len(submitted) == 2 and submitted[1]['transaction_type'] == 'SELL'
+    session = logged.get('/api/sessions').json()[0]
+    assert session['data']['protective_action'] == 'MAXIMUM_LOSS'
+    assert int(session['data']['quantity']) == 0
+
 
 def _live_cfg(**overrides):
     now_t = datetime.now(timezone.utc)
@@ -335,6 +387,7 @@ def test_network_timeout_reconciled_by_tag_prevents_duplicate_orders(logged, dat
             place_attempts += 1
             # Simulate: Zerodha accepted order and tagged it, but network dropped before response reached client
             orders_book.append({
+                **kwargs,
                 'order_id': 'ZRD_TIMEOUT_RECOVERED_01',
                 'tag': kwargs.get('tag'),
                 'status': 'COMPLETE',
@@ -485,3 +538,84 @@ def test_paper_trading_unaffected_by_live_logic(logged, monkeypatch):
     assert sess['state'] == 'COMPLETED'
     assert sess['data']['outcome'] == 'PROFIT'
     assert int(sess['data']['quantity']) == 0
+
+
+def test_partial_exit_then_complete_counts_only_new_fills(logged, database, users, monkeypatch):
+    _setup_live_env(logged, database, users, monkeypatch)
+    import app.worker as worker_mod
+    state = {'price': 1300, 'exit_filled': 4}
+    calls = []
+    class MockKite:
+        def place_order(self, **kwargs):
+            calls.append(kwargs)
+            return {'order_id': 'entry' if kwargs['transaction_type'] == 'BUY' else 'exit'}
+        def order_history(self, oid):
+            filled = 10 if oid == 'entry' else state['exit_filled']
+            return [{'status': 'COMPLETE' if filled == 10 else 'OPEN',
+                     'filled_quantity': filled, 'pending_quantity': 10 - filled,
+                     'quantity': 10, 'average_price': 1300 if oid == 'entry' else (1308 if filled == 10 else 1306)}]
+    monkeypatch.setattr(worker_mod, 'get_active_kite_adapter', lambda *a: (MockKite(), True))
+    monkeypatch.setattr(worker_mod, 'get_live_market_snapshot', lambda *a, **k: {
+        'price': state['price'], 'tradingsymbol': 'RELIANCE',
+        'source': 'ZERODHA_KITE_LIVE', 'feed_ok': True,
+    })
+    r = logged.post('/api/strategies', json=_live_cfg())
+    assert r.status_code == 201
+    result = logged.post(f"/api/strategies/{r.json()['id']}/sessions",
+                         headers={'idempotency-key': 'partial-exit-regression'})
+    assert result.status_code == 201
+    run_once()
+    state['price'] = 1306
+    run_once()
+    interim = logged.get('/api/sessions').json()[0]['data']
+    assert interim['quantity'] == 6
+    assert Decimal(interim['realized']) == 24
+    state['exit_filled'] = 10
+    run_once()
+    final_session = logged.get('/api/sessions').json()[0]
+    assert final_session['state'] == 'MANUAL_INTERVENTION_REQUIRED'
+    assert final_session['data']['protective_action'] == 'EXIT_RECONCILIATION_REQUIRED'
+    final = final_session['data']
+    assert final['quantity'] == 0
+    assert Decimal(final['realized']) == 80
+    assert len(calls) == 2
+
+
+def test_pending_entry_cancellation_blocks_competing_exit(logged, database, users, monkeypatch):
+    _setup_live_env(logged, database, users, monkeypatch)
+    import app.worker as worker
+    state = {'cancelled': False, 'cancel_calls': 0}
+    orders = []
+    class Broker:
+        def place_order(self, **request):
+            orders.append(request)
+            return {'order_id': 'entry' if request['transaction_type'] == 'BUY' else 'exit'}
+        def cancel_order(self, **kwargs):
+            state['cancel_calls'] += 1
+            raise BrokerTransportAmbiguous('cancellation acknowledgement lost')
+        def order_history(self, oid):
+            return [{'status': 'CANCELLED' if state['cancelled'] else 'OPEN',
+                     'quantity': 10, 'filled_quantity': 4, 'pending_quantity': 0 if state['cancelled'] else 6,
+                     'average_price': '1300'}]
+    monkeypatch.setattr(worker, 'get_active_kite_adapter', lambda *args: (Broker(), True))
+    monkeypatch.setattr(worker, 'get_live_market_snapshot', lambda *a, **k: {
+        'price': 1300, 'tradingsymbol': 'RELIANCE', 'source': 'ZERODHA_KITE_LIVE', 'feed_ok': True})
+    strategy = logged.post('/api/strategies', json=_live_cfg()).json()
+    result = logged.post(f"/api/strategies/{strategy['id']}/sessions", headers={'idempotency-key': 'cancel-race-regression'})
+    assert result.status_code == 201
+    sid = result.json()['id']
+    run_once()
+    with database.begin() as db:
+        session = db.get(TradingSession, sid)
+        data = json.loads(session.data)
+        data['emergency'] = True
+        session.data = json.dumps(data)
+    run_once()
+    run_once()
+    assert len(orders) == 1
+    assert state['cancel_calls'] == 1
+    with database() as db:
+        data = json.loads(db.get(TradingSession, sid).data)
+        assert data['active_entry_order']['order_id'] == 'entry'
+        assert data['quantity'] == 4
+        assert data['protective_action'] == 'ENTRY_CANCELLATION_PENDING'

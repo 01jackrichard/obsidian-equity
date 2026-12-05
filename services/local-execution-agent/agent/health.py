@@ -210,6 +210,8 @@ class HealthChecker:
                         "SELECT COUNT(*) FROM records",
                         "SELECT COUNT(*) FROM heartbeats",
                         "SELECT COUNT(*) FROM commands",
+                        "SELECT id, state, broker_order_id FROM order_intents LIMIT 1",
+                        "SELECT id, intent_id FROM order_intent_events LIMIT 1",
                         "SELECT id, disabled, role FROM users LIMIT 1",
                         "SELECT user_id, account, expires FROM broker_connections LIMIT 1",
                     ):

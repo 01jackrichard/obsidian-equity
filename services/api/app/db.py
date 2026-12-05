@@ -84,6 +84,36 @@ class Heartbeat(Base):
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     updated: Mapped[str] = mapped_column(String(40), default=now)
 
+
+class OrderIntent(Base):
+    __tablename__ = 'order_intents'
+    __table_args__ = (UniqueConstraint('account', 'signal_id', name='uq_order_intent_signal'),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    account: Mapped[str] = mapped_column(String(40), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    session_id: Mapped[str] = mapped_column(String(36), index=True)
+    signal_id: Mapped[str] = mapped_column(String(128))
+    tag: Mapped[str] = mapped_column(String(20), unique=True)
+    request: Mapped[str] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(String(40))
+    broker_order_id: Mapped[str] = mapped_column(String(64), default='')
+    filled_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    average_price: Mapped[str] = mapped_column(String(64), default='0')
+    broker_status: Mapped[str] = mapped_column(String(40), default='')
+    stream_updated: Mapped[str] = mapped_column(String(40), default='')
+    error: Mapped[str] = mapped_column(Text, default='')
+    created: Mapped[str] = mapped_column(String(40), default=now)
+    updated: Mapped[str] = mapped_column(String(40), default=now)
+
+
+class OrderIntentEvent(Base):
+    __tablename__ = 'order_intent_events'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    intent_id: Mapped[str] = mapped_column(String(36), index=True)
+    state: Mapped[str] = mapped_column(String(40))
+    detail: Mapped[str] = mapped_column(Text, default='{}')
+    created: Mapped[str] = mapped_column(String(40), default=now)
+
 is_sqlite = settings.database_url.startswith('sqlite')
 engine = create_engine(
     settings.database_url,

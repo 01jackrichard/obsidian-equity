@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, delete, text
 
 from .config import settings
-from .db import Record, Token, Heartbeat, User, TradingSession, get_db
+from .db import Record, Token, Heartbeat, User, TradingSession, BrokerConnection, OrderIntent, get_db
 from .auth import current_user, audit, digest, issue_token, consume, now, expiry
 from .schemas import Strict
 
@@ -768,7 +768,7 @@ def list_devices(user=Depends(current_user), db=Depends(get_db)):
         if last_hb_str:
             try:
                 last_hb_dt = datetime.fromisoformat(last_hb_str)
-                is_online = (now_dt - last_hb_dt).total_seconds() < 30
+                is_online = 0 <= (now_dt - last_hb_dt).total_seconds() < 30
             except Exception:
                 pass
 
@@ -804,6 +804,23 @@ def list_devices(user=Depends(current_user), db=Depends(get_db)):
             else metrics.get('database_status', 'UNVERIFIED')
         )
 
+        connection_only = bool(metrics.get('connection_only'))
+        execution_enabled = bool(is_lease_holder and not connection_only and metrics.get('execution_enabled', True))
+        if effective_status == 'REVOKED':
+            readiness_reason = 'Device has been revoked.'
+        elif connection_only and is_online:
+            readiness_reason = 'Connected in connection-only mode; trading engine is disabled.'
+        elif effective_status == 'ACTIVE' and execution_enabled:
+            readiness_reason = 'Active execution lease holder ready for live trading.'
+        elif effective_status == 'ERROR':
+            readiness_reason = str(metrics.get('critical_error') or ('Public IP mismatch' if metrics.get('ip_mismatch') else 'Agent error'))
+        elif effective_status == 'STOPPED':
+            readiness_reason = 'Agent stopped.'
+        elif effective_status == 'OFFLINE':
+            readiness_reason = 'Heartbeat expired; agent offline.'
+        else:
+            readiness_reason = f'Device status is {effective_status}; no active execution lease.'
+
         result.append({
             'device_id': dev_id,
             'device_name': d.get('device_name', 'Unknown'),
@@ -813,6 +830,9 @@ def list_devices(user=Depends(current_user), db=Depends(get_db)):
             'status': effective_status,
             'configured_role': d.get('status', 'STANDBY'),
             'is_lease_holder': is_lease_holder,
+            'connection_only': connection_only,
+            'execution_enabled': execution_enabled,
+            'readiness_reason': readiness_reason,
             'stop_requested': bool(d.get('stop_requested')),
             'broker_connected': d.get('broker_connected', False),
             'active_sessions_count': d.get('active_sessions_count', 0),
@@ -824,7 +844,7 @@ def list_devices(user=Depends(current_user), db=Depends(get_db)):
         })
 
     # Active authorized strategies and last user authorization time
-    terminal_states = {'COMPLETED', 'STOPPED', 'FAILED', 'MANUAL_INTERVENTION_REQUIRED'}
+    terminal_states = {'COMPLETED', 'STOPPED', 'FAILED'}
     all_sessions = list(
         db.scalars(
             select(TradingSession)
@@ -864,7 +884,7 @@ def list_devices(user=Depends(current_user), db=Depends(get_db)):
 
 def _evaluate_stop_exposure(db, user_id: str) -> dict:
     """Check active strategies, open broker orders, and open broker positions before stopping."""
-    terminal_states = {'COMPLETED', 'STOPPED', 'FAILED', 'MANUAL_INTERVENTION_REQUIRED'}
+    terminal_states = {'COMPLETED', 'STOPPED', 'FAILED'}
     active_sessions = list(
         db.scalars(
             select(TradingSession).where(
@@ -892,24 +912,33 @@ def _evaluate_stop_exposure(db, user_id: str) -> dict:
     open_positions = []
     broker_checked = False
     broker_error = None
+    connection_exists = db.get(BrokerConnection, user_id) is not None
+    unresolved_intents = list(db.scalars(select(OrderIntent.id).where(
+        OrderIntent.user_id == user_id,
+        OrderIntent.state.not_in({'COMPLETE', 'CANCELLED', 'REJECTED', 'AUTH_REQUIRED', 'NOT_SUBMITTED'}),
+    )))
     try:
         from .market_feed import get_active_kite_adapter
         adapter, conn = get_active_kite_adapter(db, user_id)
         if adapter and conn:
-            broker_checked = True
-            for o in (adapter.orders() or []):
+            orders = adapter.orders()
+            if not isinstance(orders, list) or any(not isinstance(o, dict) for o in orders):
+                raise ValueError('Invalid broker order evidence')
+            for o in orders:
                 st = str(o.get('status', '')).upper()
-                if st in {'OPEN', 'TRIGGER PENDING', 'PUT ORDER REQ RECEIVED', 'VALIDATION PENDING', 'OPEN PENDING', 'MODIFY PENDING'}:
+                if st not in {'COMPLETE', 'CANCELLED', 'REJECTED'}:
                     open_orders.append({
                         'order_id': o.get('order_id'),
                         'tradingsymbol': o.get('tradingsymbol'),
                         'status': st,
                         'quantity': o.get('quantity'),
                     })
-            pos_res = adapter.positions() or {}
-            net_positions = pos_res.get('net', []) if isinstance(pos_res, dict) else []
+            pos_res = adapter.positions()
+            if not isinstance(pos_res, dict) or not isinstance(pos_res.get('net'), list):
+                raise ValueError('Invalid broker position evidence')
+            net_positions = pos_res['net']
             for p in net_positions:
-                qty = int(p.get('quantity', 0) or 0)
+                qty = int(p['quantity'])
                 if qty != 0:
                     open_positions.append({
                         'tradingsymbol': p.get('tradingsymbol'),
@@ -917,6 +946,9 @@ def _evaluate_stop_exposure(db, user_id: str) -> dict:
                         'quantity': qty,
                         'pnl': p.get('pnl', 0),
                     })
+            broker_checked = True
+        elif connection_exists:
+            broker_error = 'Broker authentication unavailable; exposure is unverified'
     except Exception as exc:
         broker_error = str(exc)
 
@@ -924,6 +956,9 @@ def _evaluate_stop_exposure(db, user_id: str) -> dict:
         len(active_strategies) == 0
         and len(open_orders) == 0
         and len(open_positions) == 0
+        and not unresolved_intents
+        and not broker_error
+        and (not connection_exists or broker_checked)
     )
     warnings = []
     if active_strategies:
@@ -934,6 +969,8 @@ def _evaluate_stop_exposure(db, user_id: str) -> dict:
         warnings.append(f"{len(open_positions)} open live Zerodha position(s) remain unclosed")
     if broker_error:
         warnings.append(f"Broker check unavailable: {broker_error}")
+    if unresolved_intents:
+        warnings.append(f"{len(unresolved_intents)} unresolved order intent(s) require reconciliation")
 
     return {
         'safe_to_stop': safe_to_stop,
@@ -942,6 +979,7 @@ def _evaluate_stop_exposure(db, user_id: str) -> dict:
         'open_positions': open_positions,
         'broker_checked': broker_checked,
         'broker_error': broker_error,
+        'unresolved_intents_count': len(unresolved_intents),
         'warning': '; '.join(warnings) if warnings else None,
     }
 

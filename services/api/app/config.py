@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     public_origin: str = 'http://localhost:3000'
     secure_cookies: bool = True
     live_trading_enabled: bool = False
+    execution_journal_ready: bool = False
     live_fo_enabled: bool = False
     external_user_live_trading_enabled: bool = False
     require_mfa: bool = False

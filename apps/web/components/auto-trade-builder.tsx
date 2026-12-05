@@ -510,13 +510,16 @@ export default function AutoTradeBuilder({
           method: 'POST',
           body: JSON.stringify(singlePayload),
         });
-        const sess = await api<{ id: string }>(`/strategies/${strat.id}/sessions`, {
+        const sess = await api<{ id: string; warning?: string | null }>(`/strategies/${strat.id}/sessions`, {
           method: 'POST',
           headers: {
             'Idempotency-Key': makeIdempotencyKey(),
           },
           body: JSON.stringify({}),
         });
+        if (sess.warning) {
+          setError(sess.warning);
+        }
         setLaunchedInfo({
           sessionId: sess.id,
           label: autoLabel,

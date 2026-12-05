@@ -1,5 +1,6 @@
 """Outbound authenticated HTTPS client for Railway Cloud Platform."""
 import logging
+import threading
 from typing import Dict, Any, Optional
 from urllib.parse import urlsplit
 import httpx
@@ -21,6 +22,27 @@ class CloudAgentClient:
         self.device_id = device_id
         self.agent_token = agent_token
         self.timeout = 8.0
+        self._http: Optional[httpx.Client] = None
+        self._http_lock = threading.Lock()
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._http_lock:
+            if self._http is None or self._http.is_closed:
+                self._http = httpx.Client(
+                    timeout=self.timeout,
+                    follow_redirects=False,
+                    limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
+                )
+            return self._http
+
+    def close(self) -> None:
+        with self._http_lock:
+            if self._http is not None and not self._http.is_closed:
+                try:
+                    self._http.close()
+                except Exception:
+                    pass
+                self._http = None
 
     def _headers(self) -> Dict[str, str]:
         headers = {
@@ -35,11 +57,13 @@ class CloudAgentClient:
         """Tests connectivity and health of the central cloud API."""
         url = f"{self.api_origin}/api/health"
         try:
-            with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
-                res = client.get(url)
-                if res.status_code == 200:
-                    return True, "Cloud API is online and healthy"
-                return False, f"Cloud API returned status {res.status_code}: {res.text}"
+            res = self._get_http_client().get(url)
+            if res.status_code == 200:
+                payload = res.json()
+                if not isinstance(payload, dict) or payload.get('database') != 'ok':
+                    return False, "Cloud API responded but database health is unverified"
+                return True, "Cloud API and database reachable; live execution readiness requires separate verification"
+            return False, f"Cloud API returned status {res.status_code}: {res.text}"
         except Exception as e:
             return False, f"Connection to Cloud API failed: {e}"
 
@@ -63,13 +87,12 @@ class CloudAgentClient:
         }
         if enrollment_id:
             payload['enrollment_id'] = enrollment_id
-        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
-            res = client.post(url, json=payload)
-            if res.status_code == 200:
-                data = res.json()
-                self.agent_token = data.get('agent_token')
-                return data
-            raise RuntimeError(f"Pairing failed ({res.status_code}): {res.text}")
+        res = self._get_http_client().post(url, json=payload)
+        if res.status_code == 200:
+            data = res.json()
+            self.agent_token = data.get('agent_token')
+            return data
+        raise RuntimeError(f"Pairing failed ({res.status_code}): {res.text}")
 
     def send_heartbeat(
         self,
@@ -90,31 +113,28 @@ class CloudAgentClient:
             'broker_connected': broker_connected,
             'metrics': metrics or {},
         }
-        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
-            res = client.post(url, json=payload, headers=self._headers())
-            if res.status_code == 200:
-                return res.json()
-            raise RuntimeError(f"Heartbeat rejected ({res.status_code}): {res.text}")
+        res = self._get_http_client().post(url, json=payload, headers=self._headers())
+        if res.status_code == 200:
+            return res.json()
+        raise RuntimeError(f"Heartbeat rejected ({res.status_code}): {res.text}")
 
     def acquire_execution_lease(self) -> Dict[str, Any]:
         """Requests or renews the exclusive 30-second execution lease."""
         url = f"{self.api_origin}/api/agent/lease/acquire"
         payload = {'device_id': self.device_id}
-        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
-            res = client.post(url, json=payload, headers=self._headers())
-            if res.status_code == 200:
-                return res.json()
-            raise RuntimeError(f"Lease acquisition failed ({res.status_code}): {res.text}")
+        res = self._get_http_client().post(url, json=payload, headers=self._headers())
+        if res.status_code == 200:
+            return res.json()
+        raise RuntimeError(f"Lease acquisition failed ({res.status_code}): {res.text}")
 
     def release_execution_lease(self) -> Dict[str, Any]:
         """Releases the execution lease on shutdown so another machine can trade."""
         url = f"{self.api_origin}/api/agent/lease/release"
         payload = {'device_id': self.device_id}
         try:
-            with httpx.Client(timeout=4.0, follow_redirects=False) as client:
-                res = client.post(url, json=payload, headers=self._headers())
-                if res.status_code == 200:
-                    return res.json()
+            res = self._get_http_client().post(url, json=payload, headers=self._headers(), timeout=4.0)
+            if res.status_code == 200:
+                return res.json()
         except Exception as e:
             log.warning(f"Could not release execution lease during shutdown: {e}")
         return {'released': False}

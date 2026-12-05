@@ -101,10 +101,16 @@ async def security(request, call_next):
 def health(db=Depends(get_db)):
     db.execute(text('SELECT 1'))
     beat=db.get(Heartbeat,'paper-worker')
-    healthy=bool(beat and (datetime.now(timezone.utc)-datetime.fromisoformat(beat.updated)).total_seconds()<15)
+    try:
+        healthy=bool(beat and 0 <= (datetime.now(timezone.utc)-datetime.fromisoformat(beat.updated)).total_seconds()<15)
+    except (ValueError, TypeError):
+        healthy=False
     return {
         'database': 'ok',
         'worker': 'healthy' if healthy else 'unavailable',
+        'worker_role': 'paper',
+        'live_execution': 'requires_account_and_agent_verification',
+        'execution_journal_ready': bool(settings.execution_journal_ready),
         'mode': 'hybrid',
         'live_enabled': bool(settings.live_trading_enabled),
         'live_fo_enabled': bool(settings.live_fo_enabled),
@@ -250,7 +256,28 @@ def create_session(strategy_id: str,request: Request,user=Depends(writer),db=Dep
     except IntegrityError:
         db.rollback(); old=db.scalar(select(Command).where(Command.user_id==user.id,Command.key==key))
         return {'id':old.session_id,'message':'Session already active for this request.'}
-    return {'id':session.id,'message':'Paper session requested. Worker is validating exposure.'}
+    if config.mode == 'live':
+        from .agent_api import _get_active_lease, _get_registered_devices
+        lease = _get_active_lease(db, user_id=user.id)
+        agent_ready = bool(lease.get('active_device_id'))
+        warning = None
+        if not agent_ready:
+            devices = _get_registered_devices(db, user.id)
+            conn_only = [d.get('device_name') or did for did, d in devices.items()
+                         if (d.get('metrics') or {}).get('connection_only')]
+            if conn_only:
+                warning = (
+                    f"Device {', '.join(conn_only)} is in connection-only mode and cannot execute trades. "
+                    "Stop the connection monitor and start the trading agent (--run)."
+                )
+            else:
+                warning = (
+                    "No active Local Execution Agent holds an execution lease. "
+                    "Live session is queued and will arm once your paired agent is running and ACTIVE."
+                )
+        msg = 'Live session armed and queued for Local Execution Agent.' if agent_ready else 'Live session queued; waiting for Local Execution Agent lease.'
+        return {'id': session.id, 'message': msg, 'agent_ready': agent_ready, 'warning': warning}
+    return {'id': session.id, 'message': 'Paper session requested. Worker is validating exposure.', 'agent_ready': True, 'warning': None}
 @app.get('/api/sessions')
 def sessions(user=Depends(current_user),db=Depends(get_db)):
     def safe_json(p):
@@ -399,7 +426,7 @@ def broker_resource(resource: str,user=Depends(current_user),db=Depends(get_db))
     except Exception: raise HTTPException(502,'Broker unavailable; no action was retried')
 
 @app.post('/api/broker/order')
-def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer), db=Depends(get_db)):
+def place_direct_broker_order(body: DirectBrokerOrderInput, request: Request, user=Depends(writer), db=Depends(get_db)):
     if not settings.live_trading_enabled:
         raise HTTPException(403, 'Live trading is disabled on the server (LIVE_TRADING_ENABLED=false)')
     if user.role != 'owner' and not settings.external_user_live_trading_enabled:
@@ -408,6 +435,8 @@ def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer)
         raise HTTPException(403, 'Derivatives / F&O live trading is disabled (LIVE_FO_ENABLED=false)')
     if not body.confirm_live:
         raise HTTPException(400, 'Live real-money order requires explicit confirmation (confirm_live=True)')
+    if not settings.execution_journal_ready:
+        raise HTTPException(403, 'Live entry cutover is incomplete (EXECUTION_JOURNAL_READY=false)')
     adapter, connection = get_active_kite_adapter(db, user.id)
     if not adapter or not connection:
         raise HTTPException(409, 'Active Zerodha Kite session expired or not connected. Re-authenticate with Zerodha Kite first.')
@@ -478,11 +507,30 @@ def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer)
                     409,
                     'No active Local Execution Agent is running. Start your Local Execution Agent on your whitelisted IP to place live Zerodha orders.',
                 )
-            cmd_id = uid()
-            req_payload = {**order_params, 'created_at': now()}
-            db.add(Command(user_id=user.id, session_id=cmd_id, kind='direct_order', key=f'direct-order:{cmd_id}', done=False))
-            db.add(Record(user_id=user.id, session_id=cmd_id, kind='direct_order_req', payload=json.dumps(req_payload)))
-            db.commit()
+            import hashlib
+            from uuid import uuid5, NAMESPACE_URL
+            key = request.headers.get('idempotency-key', '')
+            if not 16 <= len(key) <= 100:
+                raise HTTPException(400, 'A stable Idempotency-Key of 16 to 100 characters is required')
+            cmd_id = str(uuid5(NAMESPACE_URL, user.id + ':direct-order:' + key))
+            account_key = getattr(connection, 'account', user.id)
+            tag = hashlib.sha256((account_key + ':direct:' + cmd_id).encode()).hexdigest()[:20]
+            order_params['tag'] = tag
+            fingerprint = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+            cmd_key = f'direct-order:{key}'
+            existing_cmd = db.scalar(select(Command).where(Command.user_id == user.id, Command.key == cmd_key))
+            if existing_cmd is None:
+                req_payload = {**order_params, 'created_at': now(), 'request_fingerprint': fingerprint}
+                db.add(Command(user_id=user.id, session_id=cmd_id, kind='direct_order', key=cmd_key, done=False))
+                db.add(Record(user_id=user.id, session_id=cmd_id, kind='direct_order_req', payload=json.dumps(req_payload)))
+                try:
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
+            original = db.scalar(select(Record).where(Record.user_id == user.id,
+                Record.session_id == cmd_id, Record.kind == 'direct_order_req'))
+            if original is None or json.loads(original.payload).get('request_fingerprint') != fingerprint:
+                raise HTTPException(409, 'Idempotency-Key conflicts with an existing order request')
 
             deadline = time.monotonic() + 12.0
             res_payload = None
@@ -496,16 +544,17 @@ def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer)
                 if res_rec:
                     res_payload = json.loads(res_rec.payload or '{}')
                     break
-                time.sleep(0.25)
+                time.sleep(0.05)
 
             if res_payload is None:
-                raise HTTPException(504, 'Local Execution Agent did not respond in time. Verify your active laptop agent is running.')
+                raise HTTPException(504, f'Order outcome pending; retain the same Idempotency-Key. Execution reference: {cmd_id}')
             if not res_payload.get('ok'):
+                if res_payload.get('state') == 'SUBMISSION_UNKNOWN':
+                    raise HTTPException(409, f'Order outcome unresolved; do not place a replacement. Execution reference: {cmd_id}')
                 raise BrokerError(res_payload.get('error') or 'Order rejected by Local Execution Agent')
             order_id = str(res_payload.get('order_id') or '')
         else:
-            resp = adapter.place_order(**order_params)
-            order_id = str(resp.get('order_id') or '')
+            raise HTTPException(409, 'Pair and start the Local Execution Agent before submitting live orders')
         audit(db, user.id, 'BROKER_DIRECT_ORDER_PLACED', {
             'order_id': order_id,
             'exchange': body.exchange,
@@ -548,6 +597,34 @@ def place_direct_broker_order(body: DirectBrokerOrderInput, user=Depends(writer)
         })
         db.commit()
         raise HTTPException(400, f"Broker order rejected: {str(exc)}")
+
+
+@app.get('/api/executions')
+def execution_journal(user=Depends(current_user)):
+    from .order_intents import journal_sessions
+    with journal_sessions() as db:
+        intents = list(db.scalars(select(OrderIntent).where(OrderIntent.user_id == user.id)
+            .order_by(OrderIntent.created.desc()).limit(200)))
+        return [{'execution_id': row.id, 'signal_id': row.signal_id,
+                 'session_id': row.session_id, 'state': row.state,
+                 'broker_status': row.broker_status, 'broker_order_id': row.broker_order_id,
+                 'filled_quantity': row.filled_quantity, 'average_price': row.average_price,
+                 'created': row.created, 'updated': row.updated, 'error': row.error,
+                 'order': {key: json.loads(row.request).get(key) for key in (
+                     'exchange', 'tradingsymbol', 'transaction_type', 'quantity', 'product', 'order_type', 'tag')}
+                 } for row in intents]
+
+
+@app.get('/api/executions/{execution_id}/events')
+def execution_events(execution_id: str, user=Depends(current_user)):
+    from .order_intents import journal_sessions
+    with journal_sessions() as db:
+        intent = db.get(OrderIntent, execution_id)
+        if intent is None or intent.user_id != user.id:
+            raise HTTPException(404, 'Execution not found')
+        return [{'state': row.state, 'created': row.created, 'detail': json.loads(row.detail)}
+                for row in db.scalars(select(OrderIntentEvent).where(OrderIntentEvent.intent_id == execution_id)
+                    .order_by(OrderIntentEvent.created))]
 
 app.include_router(market_router)
 
@@ -595,7 +672,10 @@ def emergency_kill_switch_all(user=Depends(writer), db=Depends(get_db)):
             data['closed_at'] = now()
             data['outcome'] = 'STOPPED'
             halted += 1
-        elif qty == 0 and entered == 0:
+        elif qty == 0 and entered == 0 and not data.get('active_entry_order') and not db.scalar(
+            select(OrderIntent.id).where(OrderIntent.session_id == session.id,
+                OrderIntent.state.in_(['SUBMISSION_PENDING', 'SUBMISSION_UNKNOWN', 'SUBMITTED']))
+        ):
             session.state = 'COMPLETED'
             data['closed_at'] = now()
             data['outcome'] = 'CANCELLED'
@@ -634,7 +714,7 @@ def emergency_kill_switch_all(user=Depends(writer), db=Depends(get_db)):
                 if res_rec:
                     res_payload = json.loads(res_rec.payload or '{}')
                     break
-                time.sleep(0.25)
+                time.sleep(0.05)
 
             if res_payload and res_payload.get('ok'):
                 broker_cancelled = int(res_payload.get('cancelled_orders', 0) or 0)

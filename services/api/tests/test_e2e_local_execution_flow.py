@@ -104,6 +104,10 @@ class MockKiteAdapter:
     def order_history(self, order_id):
         return self.get_order_history(order_id)
 
+    def trades(self):
+        return [{**order, 'trade_id': 'fill-' + oid, 'quantity': order['filled_quantity']}
+                for oid, order in self.orders.items() if order['filled_quantity'] > 0]
+
     def cancel_order(self, variety='regular', order_id=''):
         if str(order_id) in self.orders:
             self.orders[str(order_id)]['status'] = 'CANCELLED'
@@ -120,6 +124,9 @@ class MockKiteAdapter:
             tid = int(endpoint.split('/')[-1])
             self.gtt_triggers.pop(tid, None)
             return {'trigger_id': tid}
+        elif endpoint.startswith('/gtt/triggers/') and method == 'GET':
+            tid = int(endpoint.split('/')[-1])
+            return {'status': 'active' if tid in self.gtt_triggers else 'deleted'}
         return {}
 
     def get_positions(self):
@@ -184,6 +191,7 @@ def test_full_e2e_local_execution_lifecycle(logged, client, database, monkeypatc
 
     # Set AGENT_DEVICE_ID in environment so worker.py checks lease fencing
     monkeypatch.setenv('AGENT_DEVICE_ID', device_id)
+    monkeypatch.setenv('AGENT_FENCING_TOKEN', str(res_lease.json()['fencing_token']))
 
     # 3. Website creates Strategy & Launches Session
     t = datetime.now(timezone.utc)

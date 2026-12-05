@@ -32,6 +32,10 @@ GRANT SELECT, INSERT, UPDATE ON TABLE heartbeats TO execution_agent;
 -- commands: Agent checks for emergency cancel/stop signals and marks done.
 GRANT SELECT, UPDATE ON TABLE commands TO execution_agent;
 
+-- Apply migration 0003 before granting the independent order journal permissions.
+GRANT SELECT, INSERT, UPDATE ON TABLE order_intents TO execution_agent;
+GRANT SELECT, INSERT ON TABLE order_intent_events TO execution_agent;
+
 -- users: Agent checks whether an account is disabled and its owner role for live_policy.
 -- Password hashes and security fields are NOT granted.
 GRANT SELECT (id, disabled, role) ON TABLE users TO execution_agent;

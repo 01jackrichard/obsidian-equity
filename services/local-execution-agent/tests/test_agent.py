@@ -95,6 +95,7 @@ def test_websocket_binary_decoding_and_stale_ticks():
     from agent.websocket_feed import KiteWebSocketFeed
 
     feed = KiteWebSocketFeed(api_key="mock_key", access_token="mock_token")
+    feed._is_connected = True
     
     # Construct binary packet according to Zerodha protocol:
     # 2 bytes: number of packets (1)

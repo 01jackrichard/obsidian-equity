@@ -4,6 +4,7 @@ Protocol follows https://kite.trade/docs/connect/v3/ . No order request is blind
 """
 import hashlib
 import json
+import threading
 from decimal import Decimal
 from typing import Protocol
 from urllib.parse import urlencode
@@ -33,6 +34,28 @@ class BrokerAdapter(Protocol):
     def place_order(self, **order): ...
 
 
+class OwnedBroker:
+    """Recheck ownership at every mutation, including protective GTT operations."""
+    def __init__(self, adapter, assert_owner):
+        self._adapter = adapter
+        self._assert_owner = assert_owner
+
+    def __getattr__(self, name):
+        target = getattr(self._adapter, name)
+        if name in {'place_order', 'modify_order', 'cancel_order'}:
+            def mutate(*args, **kwargs):
+                self._assert_owner()
+                return target(*args, **kwargs)
+            return mutate
+        if name == '_request':
+            def request(method, *args, **kwargs):
+                if method.upper() in {'POST', 'PUT', 'DELETE'}:
+                    self._assert_owner()
+                return target(method, *args, **kwargs)
+            return request
+        return target
+
+
 def safe_numbers(value):
     if isinstance(value, Decimal):
         return str(value)
@@ -52,6 +75,28 @@ class KiteAdapter:
         self.api_key = api_key or settings.kite_api_key
         self.api_secret = api_secret or settings.kite_api_secret
         self.client = self  # Compatibility for owner-bound authentication service.
+        self._http: httpx.Client | None = None
+        self._http_lock = threading.Lock()
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._http_lock:
+            if self._http is None or self._http.is_closed:
+                self._http = httpx.Client(
+                    timeout=10.0,
+                    follow_redirects=False,
+                    transport=self.transport,
+                    limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+                )
+            return self._http
+
+    def close(self) -> None:
+        with self._http_lock:
+            if self._http is not None and not self._http.is_closed:
+                try:
+                    self._http.close()
+                except Exception:
+                    pass
+                self._http = None
 
     def set_access_token(self, token):
         self.token = token
@@ -60,14 +105,17 @@ class KiteAdapter:
         return 'https://kite.zerodha.com/connect/login?' + urlencode({'v': '3', 'api_key': self.api_key})
 
     def _request(self, method, path, data=None, params=None, authenticated=True, raw=False):
+        mutates_order = method in {'POST', 'PUT', 'DELETE'} and (
+            path.startswith('/orders/') or path.startswith('/gtt/triggers')
+        )
         headers = {'X-Kite-Version': '3'}
         if authenticated:
             if not self.token:
                 raise BrokerAuthenticationError('Broker reauthentication required')
             headers['Authorization'] = 'token ' + self.api_key + ':' + self.token
         try:
-            with httpx.Client(timeout=10, follow_redirects=False, transport=self.transport) as client:
-                response = client.request(method, self.BASE + path, headers=headers, data=data, params=params)
+            http_client = self._get_http_client()
+            response = http_client.request(method, self.BASE + path, headers=headers, data=data, params=params)
             if response.status_code in {401, 403}:
                 msg = 'Broker reauthentication required'
                 if response.status_code == 403:
@@ -79,6 +127,8 @@ class KiteAdapter:
                         pass
                 raise BrokerAuthenticationError(msg)
             if response.status_code >= 300:
+                if mutates_order and response.status_code >= 500:
+                    raise BrokerTransportAmbiguous('Broker mutation response unconfirmed; reconciliation required')
                 msg = f'Broker request failed ({response.status_code})'
                 try:
                     payload = json.loads(response.text)
@@ -92,16 +142,25 @@ class KiteAdapter:
             if raw:
                 return response.text
             payload = json.loads(response.text, parse_float=Decimal)
+            if not isinstance(payload, dict):
+                raise ValueError('Invalid broker response shape')
             if payload.get('status') != 'success' or 'data' not in payload:
                 raise BrokerError(str(payload.get('message') or 'Invalid broker response'))
-            return safe_numbers(payload['data'])
+            result = safe_numbers(payload['data'])
+            if mutates_order and path.startswith('/orders/') and (
+                not isinstance(result, dict) or not result.get('order_id')
+            ):
+                raise BrokerTransportAmbiguous('Broker order acknowledgement missing; reconciliation required')
+            return result
         except (httpx.TimeoutException, httpx.NetworkError):
-            if method in {'POST', 'PUT', 'DELETE'} and '/orders' in path:
+            if mutates_order:
                 raise BrokerTransportAmbiguous('Broker order transport timeout or network error; order state unconfirmed')
             raise BrokerError('Broker response unavailable or invalid; request was not retried') from None
         except (BrokerError, BrokerAuthenticationError):
             raise
         except (httpx.HTTPError, ValueError, TypeError):
+            if mutates_order:
+                raise BrokerTransportAmbiguous('Broker mutation response unavailable or invalid; reconciliation required') from None
             raise BrokerError('Broker response unavailable or invalid; request was not retried') from None
 
     def exchange(self, request_token):

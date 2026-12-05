@@ -15,8 +15,9 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import load_only
 
 from .auth import audit
-from .brokers import BrokerError, BrokerTransportAmbiguous
-from .db import Command, Heartbeat, Record, SessionLocal, TradingSession, User
+from .brokers import BrokerError, BrokerTransportAmbiguous, OwnedBroker
+from .db import BrokerConnection, Command, Heartbeat, Record, SessionLocal, TradingSession, User
+from .order_intents import submit_once, reconcile_signal, observe_order, latest_order
 from .domain import Instrument, evaluate_fundamental_filters, pnl, protective_action, reconcile, risk_check, transition
 from .fundamental import (
     calculate_user_daily_pnl,
@@ -34,6 +35,7 @@ from .gtt_helper import (
     cancel_or_reconcile_safety_gtt,
     is_gtt_supported,
     is_gtt_eligible,
+    describe_gtt_support,
 )
 
 log = logging.getLogger('hermes.worker')
@@ -381,12 +383,22 @@ def _condition_triggered(
     return False
 
 
-def _sync_broker_order(adapter, order_id: str, fallback_price: Decimal) -> dict:
+def _sync_broker_order(adapter, order_id: str, fallback_price: Decimal, account=None) -> dict:
     """Query Zerodha order history and extract latest status, filled qty, pending qty, avg price."""
     try:
-        hist = adapter.order_history(order_id)
+        cached = latest_order(account, order_id) if account else None
+        stream_recent = bool(cached and cached.get('stream_updated') and
+            (datetime.now(timezone.utc) - datetime.fromisoformat(cached['stream_updated'])).total_seconds() <= 2)
+        if cached and (stream_recent or cached['status'] in {'COMPLETE', 'CANCELLED', 'REJECTED'}):
+            hist = [cached]
+        else:
+            hist = adapter.order_history(order_id)
         if isinstance(hist, list) and hist:
             last_o = hist[-1]
+            if account:
+                accepted = observe_order(account, order_id, last_o)
+                if accepted:
+                    last_o = {**last_o, **accepted}
             status = str(last_o.get('status') or 'UNKNOWN').upper()
             filled_qty = int(last_o.get('filled_quantity') or 0)
             pending_qty = int(last_o.get('pending_quantity') or 0)
@@ -399,6 +411,7 @@ def _sync_broker_order(adapter, order_id: str, fallback_price: Decimal) -> dict:
                 'pending_quantity': pending_qty,
                 'total_quantity': total_qty,
                 'average_price': avg_decimal,
+                'fill_price_confirmed': bool(avg_p and Decimal(str(avg_p)).is_finite() and Decimal(str(avg_p)) > 0),
                 'status_message': last_o.get('status_message') or '',
                 'order_timestamp': str(last_o.get('order_timestamp') or ''),
             }
@@ -415,36 +428,79 @@ def _sync_broker_order(adapter, order_id: str, fallback_price: Decimal) -> dict:
     }
 
 
-def _find_broker_order_by_tag(adapter, tag: str) -> dict | None:
-    """Find today's order on Zerodha matching the unique tag (for idempotency and recovery)."""
+def _confirm_broker_flat(adapter, cfg, symbol: str, data: dict) -> bool:
+    """Conservatively require exit trades and a flat matching broker net position.
+
+    A nonzero aggregate position may include manual trading. Never close it here;
+    retain the discrepancy for operator reconciliation instead.
+    """
+    raw_ids = data.get('exit_order_ids') or []
+    order_ids = {str(oid) for oid in raw_ids if oid}
+    if data.get('exit_order_id'):
+        order_ids.add(str(data['exit_order_id']))
+    if not order_ids:
+        return False
     try:
-        if not hasattr(adapter, 'orders'):
-            return None
-        orders = adapter.orders()
-        if isinstance(orders, list):
-            for o in orders:
-                if str(o.get('tag') or '') == tag:
-                    return o
+        trades = adapter.trades()
+        positions = adapter.positions()
+        if not isinstance(trades, list) or not isinstance(positions, dict):
+            return False
+        net = positions.get('net')
+        if not isinstance(net, list):
+            return False
+        seen = set()
+        executed = 0
+        exit_side = 'SELL' if cfg.side == 'BUY' else 'BUY'
+        for trade in trades:
+            if str(trade.get('order_id')) not in order_ids:
+                continue
+            trade_id = trade.get('trade_id')
+            if not trade_id or trade_id in seen:
+                continue
+            if (trade.get('exchange'), trade.get('tradingsymbol'), trade.get('transaction_type')) != (
+                cfg.exchange, symbol, exit_side
+            ):
+                return False
+            seen.add(trade_id)
+            executed += int(trade['quantity'])
+        if executed != int(data.get('entered', 0)) or executed <= 0:
+            return False
+        for position in net:
+            if (position.get('exchange'), position.get('tradingsymbol'), position.get('product')) == (
+                cfg.exchange, symbol, cfg.product
+            ) and int(position['quantity']) != 0:
+                return False
+        return True
     except Exception:
-        pass
-    return None
+        return False
 
 
-def _verify_execution_ownership(db, *, for_live_broker: bool = False) -> tuple[bool, str]:
+def _verify_execution_ownership(db, *, for_live_broker: bool = False, user_id=None,
+                                device_id=None, fencing_token=None) -> tuple[bool, str]:
     """Verify distributed execution-lease ownership for both local agents and the cloud worker.
 
-    - When AGENT_DEVICE_ID is set (local agent): requires an unexpired execution_lease
-      matching AGENT_DEVICE_ID (and AGENT_FENCING_TOKEN if set).
-    - When AGENT_DEVICE_ID is unset (cloud Railway worker): yields whenever an active
-      execution_lease is held by a local agent, and for live broker orders also yields
-      whenever any non-revoked execution_device is registered.
+    Live mutations require a local device, an unexpired account-scoped lease and
+    its exact positive fencing epoch. Processes without local ownership can run
+    paper work only, and yield while an active local lease is present.
     """
     if db is None:
-        return True, 'no-db'
+        return (False, 'Persistent ownership context required') if for_live_broker else (True, 'no-db')
 
+    agent_device_id = device_id or os.getenv('AGENT_DEVICE_ID')
+    if agent_device_id and user_id is None:
+        for device_record in db.scalars(select(Record).where(Record.kind == 'execution_device')):
+            try:
+                if json.loads(device_record.payload).get('device_id') == agent_device_id:
+                    user_id = device_record.user_id
+                    break
+            except (ValueError, TypeError):
+                continue
+
+    lease_query = select(Record).where(Record.kind == 'execution_lease')
+    if user_id is not None:
+        lease_query = lease_query.where(Record.user_id == user_id)
     latest_lease_rec = db.scalar(
-        select(Record)
-        .where(Record.kind == 'execution_lease')
+        lease_query
         .order_by(Record.created.desc())
         .limit(1)
     )
@@ -463,7 +519,7 @@ def _verify_execution_ownership(db, *, for_live_broker: bool = False) -> tuple[b
 
     now_utc = datetime.now(timezone.utc)
     lease_active = bool(lease_holder and lease_exp > now_utc)
-    agent_device_id = os.getenv('AGENT_DEVICE_ID')
+    agent_device_id = device_id or os.getenv('AGENT_DEVICE_ID')
 
     if agent_device_id:
         if not lease_active or lease_holder != agent_device_id:
@@ -471,10 +527,14 @@ def _verify_execution_ownership(db, *, for_live_broker: bool = False) -> tuple[b
                 f"Device {agent_device_id} lost execution ownership immediately before order submission "
                 f"(Active lease holder: {lease_holder}, Expires: {lease_exp})."
             )
-        expected_fencing = os.getenv('AGENT_FENCING_TOKEN')
-        if expected_fencing and lease_fencing < int(expected_fencing):
+        expected_fencing = fencing_token if fencing_token is not None else os.getenv('AGENT_FENCING_TOKEN')
+        try:
+            valid_epoch = expected_fencing is not None and int(expected_fencing) > 0 and int(expected_fencing) == lease_fencing
+        except (TypeError, ValueError):
+            valid_epoch = False
+        if (expected_fencing is not None or for_live_broker) and not valid_epoch:
             return False, (
-                f"Stale fencing token {expected_fencing} < current {lease_fencing} for device {agent_device_id}."
+                f"Fencing token {expected_fencing} does not match current {lease_fencing} for device {agent_device_id}."
             )
         if for_live_broker:
             whitelisted_ip = os.getenv('AGENT_WHITELISTED_IP')
@@ -491,22 +551,7 @@ def _verify_execution_ownership(db, *, for_live_broker: bool = False) -> tuple[b
         return False, f"Cloud worker yielding to active local execution lease holder ({lease_holder})."
 
     if for_live_broker:
-        # Cloud Railway worker must NEVER independently submit live broker orders
-        if os.getenv('RAILWAY_ENVIRONMENT') or os.getenv('RAILWAY_SERVICE_NAME') or os.getenv('CLOUD_WORKER_DISABLE_LIVE') == '1':
-            return False, (
-                "Cloud Railway worker is not permitted to submit live broker orders. "
-                "Start the Local Execution Agent to execute live strategies."
-            )
-        dev_records = list(db.scalars(select(Record).where(Record.kind == 'execution_device')))
-        for r in dev_records:
-            try:
-                d = json.loads(r.payload)
-                if d.get('status') != 'REVOKED':
-                    return False, (
-                        "Cloud worker cannot submit live broker orders while a local execution device is registered."
-                    )
-            except Exception:
-                continue
+        return False, 'Live orders are not permitted without a leased local execution device'
 
     return True, 'cloud-worker'
 
@@ -536,16 +581,13 @@ def _execute_kite_market_order(
     )
 
     order_id = existing_order_id
-    if not order_id:
-        # Idempotency / Reconciliation check before placing:
-        matched = _find_broker_order_by_tag(adapter, tag)
-        if matched and matched.get('order_id'):
-            order_id = str(matched['order_id'])
-            log.info(f"Reconciled existing order {order_id} matching tag {tag}")
-
+    session = db.get(TradingSession, session_id) if db is not None else None
+    connection = db.get(BrokerConnection, session.user_id) if session is not None else None
+    account = (connection.account if connection else session.user_id) if session else None
     if not order_id:
         # Check single-device execution lease ownership IMMEDIATELY before submission
-        ok_owner, owner_reason = _verify_execution_ownership(db, for_live_broker=True)
+        ok_owner, owner_reason = _verify_execution_ownership(db, for_live_broker=True,
+            user_id=session.user_id if session else None)
         if not ok_owner:
             raise PermissionError(owner_reason)
 
@@ -574,40 +616,45 @@ def _execute_kite_market_order(
             order_params['order_type'] = 'MARKET'
             order_params['market_protection'] = '-1'
 
+        if db is None:
+            raise PermissionError('Persistent execution context is required for submission')
+        session = db.get(TradingSession, session_id)
+        if session is None:
+            raise PermissionError('Trading session is required for submission')
+        connection = db.get(BrokerConnection, session.user_id)
+        def assert_owner():
+            permitted, reason = _verify_execution_ownership(db, for_live_broker=True, user_id=session.user_id)
+            if not permitted:
+                raise PermissionError(reason)
+        account = connection.account if connection else session.user_id
+        signal_id = f'strategy:{session_id}:{tag}'
         try:
-            resp = adapter.place_order(**order_params)
-            order_id = str(resp.get('order_id') if isinstance(resp, dict) else resp or '')
-        except (BrokerTransportAmbiguous, Exception) as e:
-            # Reconcile: check if order reached Zerodha despite network drop / timeout
-            matched = _find_broker_order_by_tag(adapter, tag)
-            if matched and matched.get('order_id'):
-                order_id = str(matched['order_id'])
-                log.info(f"Recovered order {order_id} matching tag {tag} after transport error: {e}")
-            else:
-                raise
+            order_id = submit_once(
+                adapter, account=account, user_id=session.user_id, session_id=session_id,
+                signal_id=signal_id, order=order_params, assert_owner=assert_owner,
+                is_exit=tx_side != cfg.side,
+            )
+        except BrokerTransportAmbiguous:
+            order_id = reconcile_signal(adapter, account, signal_id)
 
     if not order_id:
         return 'REJECTED', fallback_price, 0, None, 'Broker did not return an order_id'
 
-    # Fast polling loop: check up to 3 times (0.15s each = ~0.45s) for immediate execution
-    latest = None
-    for _ in range(3):
-        latest = _sync_broker_order(adapter, order_id, fallback_price)
-        st = latest['status']
-        if st in {'COMPLETE', 'REJECTED', 'CANCELLED'}:
-            break
-        time.sleep(0.15)
-
-    if not latest:
-        latest = _sync_broker_order(adapter, order_id, fallback_price)
+    # Streamed updates are primary; one history read recovers missing/stale events.
+    latest = _sync_broker_order(adapter, order_id, fallback_price, account=account)
 
     st = latest['status']
     filled_qty = latest['filled_quantity']
     avg_price = latest['average_price'] if latest['average_price'] > 0 else fallback_price
     msg = latest['status_message']
 
+    if filled_qty > 0 and not latest.get('fill_price_confirmed', False):
+        raise BrokerTransportAmbiguous('Filled order has no confirmed execution price; reconciliation required')
+
     if st == 'COMPLETE':
-        return 'COMPLETE', avg_price, filled_qty or quantity, order_id, None
+        if filled_qty <= 0 or latest['pending_quantity'] != 0:
+            raise BrokerTransportAmbiguous('Inconsistent COMPLETE update; broker fill reconciliation required')
+        return 'COMPLETE', avg_price, filled_qty, order_id, None
     elif st == 'REJECTED':
         return 'REJECTED', avg_price, filled_qty, order_id, msg or 'Broker rejected order'
     elif st == 'CANCELLED':
@@ -623,7 +670,46 @@ def _execute_kite_market_order(
         return 'OPEN', avg_price, 0, order_id, None
 
 
+def _deploy_safety_gtt(db, s, cfg: StrategyInput, d: dict, kite_adapter, resolved_tsym: str,
+                       exchange: str, execution: Decimal, filled: int) -> None:
+    """Place broker-side OCO GTT when supported and record protection status truthfully."""
+    if cfg.mode != 'live' or not kite_adapter or filled <= 0 or d.get('gtt_trigger_id'):
+        return
+    tick = Decimal('0.05')
+    target_move = max(tick, ((cfg.target / Decimal(filled)) / tick).quantize(Decimal('1')) * tick)
+    loss_move = max(tick, ((min(cfg.max_loss, cfg.per_trade_loss) / Decimal(filled)) / tick).quantize(Decimal('1')) * tick)
+    if cfg.side == 'BUY':
+        target_px = float(execution + target_move)
+        stop_px = float(max(tick, execution - loss_move))
+    else:
+        target_px = float(max(tick, execution - target_move))
+        stop_px = float(execution + loss_move)
+    product = cfg.product or 'NRML'
+    supported, reason = describe_gtt_support(exchange, product)
+    d['gtt_supported'] = supported
+    gtt_id = place_safety_gtt(
+        kite_adapter=kite_adapter,
+        tradingsymbol=resolved_tsym,
+        exchange=exchange,
+        last_price=float(execution),
+        quantity=filled,
+        target_price=target_px,
+        stoploss_price=stop_px,
+        side=cfg.side,
+        product=product,
+    )
+    if gtt_id:
+        d['gtt_trigger_id'] = gtt_id
+        d['protection_mode'] = 'BROKER_GTT_AND_SOFTWARE'
+        d['protection_note'] = f'Broker GTT #{gtt_id} and software SL active'
+        record(db, s, 'notification', {'event': 'SAFETY_GTT_PLACED', 'trigger_id': gtt_id})
+    else:
+        d['protection_mode'] = 'SOFTWARE_ONLY'
+        d['protection_note'] = reason if not supported else 'GTT placement unavailable; software stop-loss active'
+
+
 def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
+    step_t0 = time.perf_counter()
     now_ist = get_ist_now(clock)
     today_ist = now_ist.strftime('%Y-%m-%d')
     time_ist = now_ist.strftime('%H:%M')
@@ -671,7 +757,15 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         move(db, s, 'ACTIVE')
         alert(db, s, f'AUTO_TRADE_MONITORING:{cfg.mode.upper()}', {'symbol': cfg.symbol, 'condition': cfg.condition_type})
 
-    kite_adapter, _ = get_active_kite_adapter(db, s.user_id)
+    kite_adapter, broker_conn = get_active_kite_adapter(db, s.user_id)
+    broker_account = getattr(broker_conn, 'account', None) or s.user_id
+    if kite_adapter and cfg.mode == 'live':
+        def assert_mutation_owner():
+            allowed, reason = _verify_execution_ownership(db, for_live_broker=True, user_id=s.user_id)
+            if not allowed:
+                raise PermissionError(reason)
+        kite_adapter = OwnedBroker(kite_adapter, assert_mutation_owner)
+    md_t0 = time.perf_counter()
     try:
         snap = get_live_market_snapshot(
             market=cfg.market,
@@ -684,6 +778,17 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
             atr_period=cfg.atr_period,
             st_multiplier=cfg.st_multiplier,
             require_broker_feed=(cfg.mode == 'live'),
+            # Exits and pending orders need fresh prices, not historical indicators.
+            # Price-only entries need history only for configured fundamental filters.
+            include_history=(
+                int(d.get('quantity', 0)) == 0
+                and not d.get('active_entry_order')
+                and not d.get('active_exit_order')
+                and s.state == 'ACTIVE'
+                and (cfg.condition_type not in {'IMMEDIATE', 'PRICE_GTE', 'PRICE_LTE'}
+                     or cfg.min_volume is not None
+                     or (fundamental_active and (plan.volume_enabled or plan.ma_enabled)))
+            ),
         )
     except TypeError:
         snap = get_live_market_snapshot(
@@ -717,6 +822,8 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
             return
 
     d.pop('feed_warning', None)
+    d.pop('blocked_reason', None)
+    md_ms = round((time.perf_counter() - md_t0) * 1000.0, 2)
     price = Decimal(str(snap['price']))
     resolved_tsym = snap.get('tradingsymbol') or cfg.tradingsymbol or cfg.symbol
     d['tick'] = d.get('tick', 0) + 1
@@ -759,7 +866,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
     action = protective_action(
         net,
         min(cfg.target, Decimal('100000000')),
-        cfg.max_loss,
+        min(cfg.max_loss, cfg.per_trade_loss),
         clock,
         cfg.exit_at,
         clock,
@@ -844,6 +951,14 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     alert(db, s, 'AMBIGUOUS_SUBMISSION_NO_RETRY', {'error': str(e)})
                     s.data = json.dumps(d)
                     return
+                except PermissionError as e:
+                    d['blocked_reason'] = str(e)
+                    d['protective_action'] = f'OWNERSHIP_FENCED: {e}'
+                    if int(d.get('entered', 0)) == 0:
+                        move(db, s, 'ENTRY_PAUSED')
+                    alert(db, s, 'OWNERSHIP_FENCED', {'reason': str(e)})
+                    s.data = json.dumps(d)
+                    return
                 except BrokerError as e:
                     d['entry_cancelled'] = True
                     d['protective_action'] = f'ORDER_REJECTED: {e}'
@@ -862,7 +977,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     return
 
                 if st == 'COMPLETE':
-                    filled = filled_qty or cfg.quantity
+                    filled = filled_qty
                     prior_filled = int(d.get('entered', 0))
                     delta_qty = filled - prior_filled
                     d['entered'] = filled
@@ -905,34 +1020,10 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                         },
                     )
                     alert(db, s, f'ENTRY_FILLED:{cfg.side}', {'symbol': resolved_tsym, 'price': str(execution), 'mode': cfg.mode})
-                    if cfg.mode == 'live' and kite_adapter and filled > 0:
-                        tick = Decimal('0.05')
-                        target_move = ((cfg.target / Decimal(filled)) / tick).quantize(Decimal('1')) * tick
-                        loss_move = ((cfg.max_loss / Decimal(filled)) / tick).quantize(Decimal('1')) * tick
-                        target_move = max(tick, target_move)
-                        loss_move = max(tick, loss_move)
-                        if cfg.side == 'BUY':
-                            target_px = float(execution + target_move)
-                            stop_px = float(max(tick, execution - loss_move))
-                        else:
-                            target_px = float(max(tick, execution - target_move))
-                            stop_px = float(execution + loss_move)
-                        gtt_id = place_safety_gtt(
-                            kite_adapter=kite_adapter,
-                            tradingsymbol=resolved_tsym,
-                            exchange=snap.get('exchange', 'NSE'),
-                            last_price=float(execution),
-                            quantity=filled,
-                            target_price=target_px,
-                            stoploss_price=stop_px,
-                            side=cfg.side,
-                            product=cfg.product or 'NRML',
-                        )
-                        if gtt_id:
-                            d['gtt_trigger_id'] = gtt_id
-                            record(db, s, 'notification', {'event': 'SAFETY_GTT_PLACED', 'trigger_id': gtt_id})
-                        else:
-                            d['gtt_supported'] = is_gtt_eligible(snap.get('exchange', 'NSE'), cfg.product or '')
+                    _deploy_safety_gtt(
+                        db, s, cfg, d, kite_adapter, resolved_tsym,
+                        snap.get('exchange', 'NSE'), execution, filled,
+                    )
                 elif st == 'PARTIALLY_FILLED':
                     filled = filled_qty
                     prior_filled = int(d.get('entered', 0))
@@ -1011,6 +1102,10 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                 elif st in {'REJECTED', 'CANCELLED'}:
                     if int(d.get('entered', 0)) > 0:
                         d.pop('active_entry_order', None)
+                        _deploy_safety_gtt(
+                            db, s, cfg, d, kite_adapter, resolved_tsym,
+                            snap.get('exchange', 'NSE'), execution, int(d['entered']),
+                        )
                         record(
                             db,
                             s,
@@ -1091,26 +1186,39 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
         if s.state == 'EXITING':
             move(db, s, 'RECONCILING')
 
-        # Cancel any pending entry order if one remains and sync final filled qty
-        if d.get('active_entry_order'):
-            active_eo = d.pop('active_entry_order')
-            if cfg.mode == 'live' and kite_adapter and active_eo.get('order_id'):
+        # Never exit while an entry can still fill. A cancellation acknowledgement
+        # is not terminal-state evidence, and ambiguity must preserve the order ID.
+        if d.get('active_entry_order') and cfg.mode == 'live':
+            active_eo = d['active_entry_order']
+            if not kite_adapter or not active_eo.get('order_id'):
+                d['protective_action'] = 'ENTRY_CANCELLATION_UNRESOLVED'
+                s.data = json.dumps(d)
+                return
+            synced = _sync_broker_order(kite_adapter, str(active_eo['order_id']), price, account=broker_account)
+            terminal_entry = {'COMPLETE', 'CANCELLED', 'REJECTED'}
+            if synced['status'] not in terminal_entry and not active_eo.get('cancel_requested'):
+                active_eo['cancel_requested'] = True
                 try:
                     kite_adapter.cancel_order(live_confirmed=True, variety='regular', order_id=active_eo['order_id'])
-                except Exception:
-                    pass
-                try:
-                    synced = _sync_broker_order(kite_adapter, str(active_eo['order_id']), price)
-                    synced_qty = int(synced.get('filled_quantity', 0) or 0)
-                    prior_qty = int(d.get('quantity', 0) or 0)
-                    if synced_qty > prior_qty:
-                        avg_px = synced.get('average_price') or price
-                        d['entered'] = synced_qty
-                        d['quantity'] = synced_qty
-                        d['entry_price'] = str(avg_px)
-                        d['entry_cost'] = str(avg_px * Decimal(synced_qty))
-                except Exception:
-                    pass
+                except Exception as error:
+                    alert(db, s, 'ENTRY_CANCELLATION_UNCONFIRMED', {'error_type': type(error).__name__})
+                synced = _sync_broker_order(kite_adapter, str(active_eo['order_id']), price, account=broker_account)
+            if synced['status'] not in terminal_entry:
+                d['protective_action'] = 'ENTRY_CANCELLATION_PENDING'
+                s.data = json.dumps(d)
+                return
+            synced_qty = int(synced['filled_quantity'])
+            if synced_qty < int(d.get('entered', 0)) or (synced_qty > 0 and not synced.get('fill_price_confirmed')):
+                d['protective_action'] = 'ENTRY_FILL_RECONCILIATION_REQUIRED'
+                s.data = json.dumps(d)
+                return
+            if synced_qty > 0:
+                avg_px = synced['average_price']
+                d['entered'] = synced_qty
+                d['quantity'] = synced_qty
+                d['entry_price'] = str(avg_px)
+                d['entry_cost'] = str(avg_px * Decimal(synced_qty))
+            d.pop('active_entry_order', None)
 
         open_qty = int(d.get('quantity', 0))
         if open_qty > 0:
@@ -1124,6 +1232,12 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                 if d.get('gtt_trigger_id') and kite_adapter:
                     gtt_res, gen_oid = cancel_or_reconcile_safety_gtt(kite_adapter, int(d['gtt_trigger_id']))
                     record(db, s, 'notification', {'event': f'SAFETY_GTT_{gtt_res}', 'trigger_id': d['gtt_trigger_id'], 'generated_order_id': gen_oid})
+                    if gtt_res == 'UNKNOWN':
+                        move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
+                        d['protective_action'] = 'GTT_CANCELLATION_UNRESOLVED'
+                        alert(db, s, 'GTT_CANCELLATION_UNRESOLVED')
+                        s.data = json.dumps(d)
+                        return
                     d.pop('gtt_trigger_id', None)
                     if gtt_res == 'TRIGGERED':
                         if gen_oid:
@@ -1154,6 +1268,12 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     alert(db, s, 'AMBIGUOUS_EXIT_NO_RETRY', {'error': str(e)})
                     s.data = json.dumps(d)
                     return
+                except PermissionError as e:
+                    d['blocked_reason'] = str(e)
+                    d['protective_action'] = f'EXIT_FENCED: {e}'
+                    alert(db, s, 'EXIT_OWNERSHIP_FENCED', {'reason': str(e)})
+                    s.data = json.dumps(d)
+                    return
                 except BrokerError as e:
                     move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
                     d['protective_action'] = f'EXIT_REJECTED: {e}'
@@ -1169,13 +1289,33 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     return
 
                 if st == 'COMPLETE':
-                    filled = exit_filled_qty or open_qty
+                    prior_exit_filled = int(active_xo.get('filled_quantity', 0)) if active_xo else 0
+                    filled = exit_filled_qty - prior_exit_filled
+                    if filled < 0 or filled > open_qty:
+                        move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
+                        d['protective_action'] = 'INCONSISTENT_EXIT_FILL_QUANTITY'
+                        alert(db, s, 'INCONSISTENT_EXIT_FILL_QUANTITY')
+                        s.data = json.dumps(d)
+                        return
                     avg_in = Decimal(d['entry_cost']) / Decimal(open_qty) if open_qty else Decimal('0')
-                    pnl_step = (exec_exit - avg_in) * Decimal(filled) if cfg.side == 'BUY' else (avg_in - exec_exit) * Decimal(filled)
-                    d['quantity'] = 0
-                    d['entry_cost'] = '0'
+                    if prior_exit_filled and not active_xo.get('average_price'):
+                        move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
+                        d['protective_action'] = 'EXIT_FILL_COST_RECONCILIATION_REQUIRED'
+                        alert(db, s, d['protective_action'])
+                        s.data = json.dumps(d)
+                        return
+                    previous_notional = Decimal(str(active_xo.get('average_price', 0))) * prior_exit_filled if active_xo else Decimal('0')
+                    delta_notional = exec_exit * exit_filled_qty - previous_notional
+                    pnl_step = (delta_notional - avg_in * filled) * sign
+                    d['quantity'] = open_qty - filled
+                    d['entry_cost'] = str(avg_in * Decimal(d['quantity']))
                     d['exit_price'] = str(exec_exit)
-                    d['closed_at'] = clock.isoformat()
+                    d['exit_order_id'] = exit_oid
+                    if exit_oid:
+                        eids = list(d.get('exit_order_ids') or [])
+                        if str(exit_oid) not in eids:
+                            eids.append(str(exit_oid))
+                        d['exit_order_ids'] = eids
                     d['realized'] = str(Decimal(d['realized']) + pnl_step)
                     d['fees'] = str(Decimal(d['fees']) + cfg.fees_per_fill)
                     d.pop('active_exit_order', None)
@@ -1202,7 +1342,7 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                             'tradingsymbol': resolved_tsym,
                             'state': 'COMPLETE',
                             'filled': filled,
-                            'residual': 0,
+                            'residual': d['quantity'],
                             'price': str(exec_exit),
                             'order_id': exit_oid,
                             'mode': cfg.mode,
@@ -1214,7 +1354,15 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     delta_qty = filled - prior_exit_filled
                     if delta_qty > 0:
                         avg_in = Decimal(d['entry_cost']) / Decimal(open_qty) if open_qty else Decimal('0')
-                        pnl_step = (exec_exit - avg_in) * Decimal(delta_qty) if cfg.side == 'BUY' else (avg_in - exec_exit) * Decimal(delta_qty)
+                        if delta_qty > open_qty or (prior_exit_filled and not active_xo.get('average_price')):
+                            move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
+                            d['protective_action'] = 'EXIT_FILL_COST_RECONCILIATION_REQUIRED'
+                            alert(db, s, d['protective_action'])
+                            s.data = json.dumps(d)
+                            return
+                        previous_notional = Decimal(str(active_xo.get('average_price', 0))) * prior_exit_filled if active_xo else Decimal('0')
+                        delta_notional = exec_exit * filled - previous_notional
+                        pnl_step = (delta_notional - avg_in * delta_qty) * sign
                         d['quantity'] = open_qty - delta_qty
                         d['entry_cost'] = str(avg_in * Decimal(d['quantity']))
                         d['realized'] = str(Decimal(d['realized']) + pnl_step)
@@ -1247,10 +1395,16 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                                 'mode': cfg.mode,
                             },
                         )
+                    if exit_oid:
+                        eids = list(d.get('exit_order_ids') or [])
+                        if str(exit_oid) not in eids:
+                            eids.append(str(exit_oid))
+                        d['exit_order_ids'] = eids
                     d['active_exit_order'] = {
                         'order_id': exit_oid,
                         'tag': exit_tag,
                         'filled_quantity': filled,
+                        'average_price': str(exec_exit),
                         'requested_quantity': open_qty,
                         'last_sync': clock.isoformat(),
                     }
@@ -1343,6 +1497,15 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
                     },
                 )
 
+        if cfg.mode == 'live' and int(d.get('entered', 0)) > 0 and int(d['quantity']) == 0:
+            if not _confirm_broker_flat(kite_adapter, cfg, resolved_tsym, d):
+                move(db, s, 'MANUAL_INTERVENTION_REQUIRED')
+                d['protective_action'] = 'EXIT_RECONCILIATION_REQUIRED'
+                d.pop('closed_at', None)
+                alert(db, s, 'EXIT_RECONCILIATION_REQUIRED')
+                s.data = json.dumps(d)
+                return
+            d['broker_flat_confirmed_at'] = clock.isoformat()
         move(db, s, reconcile(int(d['quantity']), int(d['quantity']), False, False))
         final_net = Decimal(d['realized']) - Decimal(d['fees'])
         if s.state == 'COMPLETED':
@@ -1362,6 +1525,10 @@ def _step_real_market(db, s, cfg: StrategyInput, d: dict, clock: datetime):
     final_avg = Decimal(d.get('entry_cost', '0')) / final_qty if final_qty else Decimal('0')
     d['unrealized'] = str(((price - final_avg) * final_qty * sign) if final_qty else Decimal('0'))
     d['estimated_net'] = str(Decimal(d.get('realized', '0')) + Decimal(d['unrealized']) - Decimal(d.get('fees', '0')))
+    d['latency_ms'] = {
+        'market_data_ms': md_ms,
+        'total_ms': round((time.perf_counter() - step_t0) * 1000.0, 2),
+    }
     s.data = json.dumps(d)
 
 
@@ -1370,6 +1537,15 @@ def step(db, s, clock):
         return
     cfg = StrategyInput.model_validate_json(s.snapshot)
     d = json.loads(s.data)
+    if cfg.mode == 'live' and cfg.market != 'synthetic':
+        allowed, reason = _verify_execution_ownership(db, for_live_broker=True, user_id=s.user_id)
+        if not allowed:
+            if d.get('execution_owner_blocked') != reason:
+                alert(db, s, 'EXECUTION_OWNER_BLOCKED', {'reason': reason})
+            d['execution_owner_blocked'] = reason
+            s.data = json.dumps(d)
+            return
+        d.pop('execution_owner_blocked', None)
     if cfg.market == 'synthetic':
         _step_synthetic(db, s, cfg, d, clock)
     else:
@@ -1445,6 +1621,7 @@ def run_once(recover=False):
                 return False
 
         # Enforce distributed lease fencing across both local agents and cloud worker
+        is_local_agent = bool(os.getenv('AGENT_DEVICE_ID'))
         ok_owner, owner_reason = _verify_execution_ownership(db, for_live_broker=False)
         if not ok_owner:
             log.warning(f"Execution fenced out: {owner_reason}")
@@ -1495,6 +1672,11 @@ def run_once(recover=False):
                     s.data = json.dumps(d_check)
                     move(db, s, 'STOPPED')
                     continue
+            if not is_local_agent and cfg_check.get('mode') == 'live':
+                if d_check.get('blocked_reason') != 'WAITING_FOR_LOCAL_AGENT_LEASE':
+                    d_check['blocked_reason'] = 'WAITING_FOR_LOCAL_AGENT_LEASE'
+                    s.data = json.dumps(d_check)
+                continue
             if recover and s.state in {'ACTIVE', 'ENTRY_PAUSED', 'EXITING', 'RECONCILING', 'STARTING'}:
                 if cfg_check.get('mode') == 'live' and not d_check.get('explicitly_authorized'):
                     d_check['entry_cancelled'] = True
@@ -1516,7 +1698,10 @@ def run_once(recover=False):
             if plan_saved and plan.active:
                 apply_fundamental_account_checks(db, uid, today_ist, time_ist, plan, sessions)
 
-        for command in db.scalars(select(Command).where(Command.done == False)):
+        for command in db.scalars(select(Command).where(
+            Command.done == False,
+            Command.kind.not_in({'direct_order', 'kill_switch_broker'}),
+        )):
             command.done = True
     return True
 

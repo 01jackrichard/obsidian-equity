@@ -126,12 +126,21 @@ KITE_INTERVAL_MAP = {
 _FEED_LOCK = threading.Lock()
 _CHART_CACHE: dict[tuple, dict] = {}
 _INSTRUMENTS_CACHE: dict[str, dict] = {}
+_CANDLE_CACHE: dict[tuple, dict] = {}
+_ADAPTER_CACHE: dict[str, tuple[tuple, KiteAdapter]] = {}
 
 
 def clear_market_caches():
     with _FEED_LOCK:
         _CHART_CACHE.clear()
         _INSTRUMENTS_CACHE.clear()
+        _CANDLE_CACHE.clear()
+        for _, adapter in _ADAPTER_CACHE.values():
+            try:
+                adapter.close()
+            except Exception:
+                pass
+        _ADAPTER_CACHE.clear()
 
 
 def get_kite_app_config(db, user_id: str) -> dict:
@@ -178,12 +187,24 @@ def get_active_kite_adapter(db, user_id: str) -> tuple[KiteAdapter | None, Broke
     if not cfg:
         return None, conn
     try:
+        cache_key = (conn.encrypted_token, cfg['api_key'], cfg['api_secret'])
+        with _FEED_LOCK:
+            cached = _ADAPTER_CACHE.get(user_id)
+            if cached and cached[0] == cache_key:
+                return cached[1], conn
+            if cached:
+                try:
+                    cached[1].close()
+                except Exception:
+                    pass
         token = decrypt(conn.encrypted_token)
         adapter = KiteAdapter(
             token=token,
             api_key=cfg['api_key'],
             api_secret=cfg['api_secret'],
         )
+        with _FEED_LOCK:
+            _ADAPTER_CACHE[user_id] = (cache_key, adapter)
         return adapter, conn
     except Exception:
         return None, conn
@@ -381,6 +402,7 @@ def _kite_try_snapshot(
     expiry: str | None = None,
     strike: float | None = None,
     option_type: str | None = None,
+    include_history: bool = True,
 ) -> dict | None:
     """Attempt to resolve instrument & live quote/candles via connected Zerodha KiteAdapter."""
     if adapter is None:
@@ -402,7 +424,7 @@ def _kite_try_snapshot(
             )
             if expiry:
                 exact = [r for r in futs if r.get('expiry') == expiry]
-                target_row = exact[0] if exact else (futs[0] if futs else None)
+                target_row = exact[0] if exact else None
             elif futs:
                 target_row = futs[0]
         elif market == 'index-options' and (strike is None or not option_type):
@@ -422,7 +444,7 @@ def _kite_try_snapshot(
             )
             if expiry:
                 exact = [r for r in opts if r.get('expiry') == expiry]
-                target_row = exact[0] if exact else (opts[0] if opts else None)
+                target_row = exact[0] if exact else None
             elif opts:
                 target_row = opts[0]
         elif market in {'commodities', 'currency'}:
@@ -437,7 +459,7 @@ def _kite_try_snapshot(
                 )
                 if expiry:
                     exact = [r for r in opts if r.get('expiry') == expiry]
-                    target_row = exact[0] if exact else (opts[0] if opts else None)
+                    target_row = exact[0] if exact else None
                 elif opts:
                     target_row = opts[0]
             else:
@@ -447,7 +469,7 @@ def _kite_try_snapshot(
                 )
                 if expiry:
                     exact = [r for r in futs if r.get('expiry') == expiry]
-                    target_row = exact[0] if exact else (futs[0] if futs else None)
+                    target_row = exact[0] if exact else None
                 elif futs:
                     target_row = futs[0]
 
@@ -499,9 +521,30 @@ def _kite_try_snapshot(
         k_interval, lookback_days = KITE_INTERVAL_MAP.get(interval, ('5minute', 10))
         agg_factor = {'2m': 2, '4m': 4, '2h': 2, '3h': 3, '4h': 4, '1w': 5, '1mo': 21, '3mo': 63, '4mo': 84, '6mo': 126, '12mo': 252}.get(interval, 1)
         try:
-            now_ist = datetime.now(IST)
-            start_ist = now_ist - timedelta(days=lookback_days)
-            c_resp = adapter.candles(token, start_ist.strftime('%Y-%m-%d %H:%M:%S'), now_ist.strftime('%Y-%m-%d %H:%M:%S'), k_interval)
+            if not include_history:
+                c_resp = {'candles': []}
+            else:
+                candle_key = (getattr(adapter, 'token', '') or '', str(token), k_interval, lookback_days)
+                now_m = time.monotonic()
+                candle_ttl = 15.0 if k_interval in {'minute', '3minute', '5minute', '10minute', '15minute'} else 30.0
+                c_resp = None
+                if getattr(adapter, 'transport', None) is None:
+                    with _FEED_LOCK:
+                        cached_c = _CANDLE_CACHE.get(candle_key)
+                        if cached_c and (now_m - cached_c['ts']) < candle_ttl:
+                            c_resp = cached_c['data']
+                if c_resp is None:
+                    now_ist = datetime.now(IST)
+                    start_ist = now_ist - timedelta(days=lookback_days)
+                    c_resp = adapter.candles(
+                        token,
+                        start_ist.strftime('%Y-%m-%d %H:%M:%S'),
+                        now_ist.strftime('%Y-%m-%d %H:%M:%S'),
+                        k_interval,
+                    )
+                    if getattr(adapter, 'transport', None) is None and isinstance(c_resp, dict):
+                        with _FEED_LOCK:
+                            _CANDLE_CACHE[candle_key] = {'ts': time.monotonic(), 'data': c_resp}
             raw_bars = [
                 {
                     'time': str(row[0]),
@@ -627,6 +670,7 @@ def get_live_market_snapshot(
     atr_period: int = 10,
     st_multiplier: Decimal = Decimal('3'),
     require_broker_feed: bool = False,
+    include_history: bool = True,
 ) -> dict:
     """Resolve live price, bars, Supertrend overlay, lot size, and source for any supported market/symbol."""
     sym_up = symbol.strip().upper()
@@ -641,13 +685,14 @@ def get_live_market_snapshot(
     exchange = 'BFO' if sym_up == 'SENSEX' and market in {'index-futures', 'index-options'} else exchange_map.get(market, 'NSE')
 
     # 1. Try connected Zerodha Kite first
-    kite_data = _kite_try_snapshot(kite_adapter, exchange, sym_up, interval, market, expiry, strike, option_type)
+    kite_data = _kite_try_snapshot(kite_adapter, exchange, sym_up, interval, market, expiry, strike, option_type,
+                                   include_history=include_history)
     if kite_data and kite_data['price'] > 0:
         bars = kite_data['bars']
         effective_source = kite_data['source']
         candles_source = kite_data.get('candles_source', 'ZERODHA_KITE_HISTORICAL' if bars else 'UNAVAILABLE')
         # Fallback candles from Yahoo ONLY for paper/preview if Kite subscription doesn't include Historical API
-        if len(bars) < 15 and not require_broker_feed:
+        if include_history and len(bars) < 15 and not require_broker_feed:
             y_snap = _fetch_public_market_data(market, sym_up, interval, expiry, strike, option_type)
             if y_snap and y_snap.get('bars'):
                 bars = y_snap['bars']

@@ -17,6 +17,8 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Matrix Market Local Execution Agent for Zerodha Kite Connect."
     )
+    parser.add_argument('--connect-only', action='store_true',
+                        help='Report device connectivity without broker access or trading execution.')
     parser.add_argument(
         '--run',
         action='store_true',
@@ -295,6 +297,22 @@ def run_onboarding(config, args) -> int:
 def main():
     args = parse_args()
     config = load_agent_config()
+
+    if args.connect_only:
+        import signal
+        import threading
+        from .connection_monitor import monitor
+        lock_handle = acquire_single_instance_lock(config.base_dir)
+        if not lock_handle:
+            raise RuntimeError('An agent instance is already running on this machine')
+        stop = threading.Event()
+        signal.signal(signal.SIGINT, lambda *args: stop.set())
+        signal.signal(signal.SIGTERM, lambda *args: stop.set())
+        try:
+            monitor(config, stop=stop)
+        finally:
+            lock_handle.close()
+        return
 
     # Propagate DPAPI-decrypted production DB and Fernet keys to app.config before importing app.worker
     if config.database_url:

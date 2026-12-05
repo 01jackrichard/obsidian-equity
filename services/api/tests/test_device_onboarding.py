@@ -239,6 +239,7 @@ def test_direct_dma_order_routes_through_local_agent(logged, client, database, m
     # Acquire lease for dma-node-1
     lease = client.post('/api/agent/lease/acquire', json={'device_id': 'dma-node-1'}, headers={'X-Agent-Token': tok}).json()
     assert lease['acquired'] is True
+    logged.headers['Idempotency-Key'] = 'direct-order-test-0001'
 
     # Simulate local agent ticking in background and placing order via mocked adapter
     with tempfile.TemporaryDirectory() as tmp:
@@ -252,6 +253,8 @@ def test_direct_dma_order_routes_through_local_agent(logged, client, database, m
             agent_token=tok,
         )
         mgr = ExecutionManager(cfg)
+
+        mgr.fencing_token = lease['fencing_token']
 
         class FakeAdapter:
             def place_order(self, **kw):
@@ -280,8 +283,8 @@ def test_direct_dma_order_routes_through_local_agent(logged, client, database, m
     assert res_ok.json()['order_id'] == 'ZERODHA-LOCAL-12345'
 
 
-def test_kill_switch_cancels_orders_and_squares_off_broker_positions(logged, client, database, monkeypatch):
-    """Kill switch halts zero-qty sessions and routes broker order cancel + square-off through active local agent."""
+def test_kill_switch_does_not_touch_unowned_broker_positions(logged, client, database, monkeypatch):
+    """An emergency request must not cancel manual orders or close unfamiliar positions."""
     from unittest.mock import patch
     from agent.bootstrap import AgentConfig
     from agent.execution_manager import ExecutionManager
@@ -296,7 +299,8 @@ def test_kill_switch_cancels_orders_and_squares_off_broker_positions(logged, cli
         'public_ip': '136.185.14.223',
     }).json()
     tok = reg['agent_token']
-    assert client.post('/api/agent/lease/acquire', json={'device_id': 'kill-node-1'}, headers={'X-Agent-Token': tok}).json()['acquired']
+    lease = client.post('/api/agent/lease/acquire', json={'device_id': 'kill-node-1'}, headers={'X-Agent-Token': tok}).json()
+    assert lease['acquired']
 
     cancelled_ids = []
     placed_exits = []
@@ -324,6 +328,7 @@ def test_kill_switch_cancels_orders_and_squares_off_broker_positions(logged, cli
             agent_token=tok,
         )
         mgr = ExecutionManager(cfg)
+        mgr.fencing_token = lease['fencing_token']
 
         def run_agent_once():
             time.sleep(0.3)
@@ -338,8 +343,7 @@ def test_kill_switch_cancels_orders_and_squares_off_broker_positions(logged, cli
 
     assert res.status_code == 200, res.text
     data = res.json()
-    assert data['broker_cancelled'] == 1
-    assert data['broker_squared_off'] == 1
-    assert cancelled_ids == ['ORD-OPEN-1']
-    assert placed_exits[0]['transaction_type'] == 'SELL'
-    assert placed_exits[0]['quantity'] == 5
+    assert data['broker_cancelled'] == 0
+    assert data['broker_squared_off'] == 0
+    assert cancelled_ids == []
+    assert placed_exits == []

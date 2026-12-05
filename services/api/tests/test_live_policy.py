@@ -15,6 +15,7 @@ from app.live_policy import live_entry_denial
     ('live',True,True,True,'owner',False,'commodities','MCX',True),
 ])
 def test_live_permissions(monkeypatch,mode,enabled,external,fo,role,disabled,market,exchange,allowed):
+    monkeypatch.setattr(settings,'execution_journal_ready',True)
     monkeypatch.setattr(settings,'live_trading_enabled',enabled)
     monkeypatch.setattr(settings,'external_user_live_trading_enabled',external)
     monkeypatch.setattr(settings,'live_fo_enabled',fo)
