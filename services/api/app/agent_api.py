@@ -805,13 +805,17 @@ def list_devices(user=Depends(current_user), db=Depends(get_db)):
         )
 
         connection_only = bool(metrics.get('connection_only'))
+        manual_count = int(metrics.get('manual_intervention_count') or 0)
         execution_enabled = bool(is_lease_holder and not connection_only and metrics.get('execution_enabled', True))
         if effective_status == 'REVOKED':
             readiness_reason = 'Device has been revoked.'
         elif connection_only and is_online:
             readiness_reason = 'Connected in connection-only mode; trading engine is disabled.'
         elif effective_status == 'ACTIVE' and execution_enabled:
-            readiness_reason = 'Active execution lease holder ready for live trading.'
+            if manual_count > 0:
+                readiness_reason = f'Active execution lease holder ready ({manual_count} session(s) need reconciliation in Trades & P&L).'
+            else:
+                readiness_reason = 'Active execution lease holder ready for live trading.'
         elif effective_status == 'ERROR':
             readiness_reason = str(metrics.get('critical_error') or ('Public IP mismatch' if metrics.get('ip_mismatch') else 'Agent error'))
         elif effective_status == 'STOPPED':

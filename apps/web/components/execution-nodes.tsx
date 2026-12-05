@@ -468,7 +468,13 @@ export default function ExecutionNodesPage() {
                           : `${dev.active_sessions_count} active session${dev.active_sessions_count === 1 ? '' : 's'}`}
                       </div>
                       {dev.readiness_reason && (
-                        <div style={{ fontSize: '0.7rem', color: dev.execution_enabled ? '#10b981' : '#f59e0b', marginTop: '2px' }}>
+                        <div
+                          style={{
+                            fontSize: '0.7rem',
+                            color: st === 'ERROR' ? '#ef4444' : dev.execution_enabled ? '#10b981' : '#f59e0b',
+                            marginTop: '2px',
+                          }}
+                        >
                           {dev.readiness_reason}
                         </div>
                       )}

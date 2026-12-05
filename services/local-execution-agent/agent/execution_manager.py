@@ -41,6 +41,7 @@ class ExecutionManager:
         self.successful_ticks = 0
         self.failed_ticks = 0
         self.active_sessions_count = 0
+        self.manual_intervention_count = 0
         self.start_time = 0.0
         self.last_ip_check_at = 0.0
         self.current_public_ip: Optional[str] = None
@@ -86,6 +87,7 @@ class ExecutionManager:
             'has_lease': self.has_lease,
             'agent_status': self.agent_state,
             'active_sessions_count': self.active_sessions_count,
+            'manual_intervention_count': self.manual_intervention_count,
             'broker_connected': bool(self.ws_feed and self.ws_feed.is_connected),
             'use_websocket': self.config.use_websocket,
             'last_tick_ms': round(self.last_tick_ms, 2),
@@ -267,15 +269,13 @@ class ExecutionManager:
                 active_cnt = int(
                     db.scalar(
                         select(func.count(TradingSession.id))
-                        .where(TradingSession.state.not_in({'COMPLETED', 'STOPPED', 'FAILED'}))
+                        .where(TradingSession.state.not_in(TERMINAL))
                     ) or 0
                 )
                 self.active_sessions_count = active_cnt
                 manual_count = int(db.scalar(select(func.count(TradingSession.id)).where(
                     TradingSession.state == 'MANUAL_INTERVENTION_REQUIRED')) or 0)
-                if manual_count:
-                    self.agent_state = 'ATTENTION_REQUIRED'
-                    self.last_error = 'Manual reconciliation required; unresolved sessions remain active'
+                self.manual_intervention_count = manual_count
                 if active_cnt > 0:
                     self._saw_active_session = True
                 elif self._saw_active_session and active_cnt == 0:
